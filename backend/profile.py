@@ -168,12 +168,14 @@ def calibrate(feedback: list[dict], current: float) -> float:
     return current
 
 
-def add_feedback(name: str, score: float, label: str) -> float:
+def add_feedback(name: str, score: float, label: str, event: str | None = None) -> float:
     name, d = ensure_profile(name)
     meta_path = d / "profile.json"
     meta = read_json(meta_path, {"name": name, "feedback": []})
     feedback = list(meta.get("feedback") or [])
-    feedback.append({"label": label, "score": float(score)})
+    if event:
+        feedback = [row for row in feedback if row.get("event") != event]
+    feedback.append({"label": label, "score": float(score), "event": event})
     feedback = feedback[-200:]
     cfg = read_json(CONFIG, {})
     current = float(meta.get("threshold") if meta.get("threshold") is not None else cfg.get("threshold", 0.35))
@@ -235,6 +237,7 @@ def main() -> int:
 
     f = sub.add_parser("feedback")
     f.add_argument("--profile", default=None)
+    f.add_argument("--event")
     f.add_argument("--score", type=float, required=True)
     f.add_argument("--label", choices=["correct", "wrong"], required=True)
 
@@ -260,7 +263,7 @@ def main() -> int:
         else:
             add_reference(args.profile or active_name(), Path(args.audio).expanduser().resolve(), args.offset, args.duration)
     elif args.cmd == "feedback":
-        add_feedback(args.profile or active_name(), args.score, args.label)
+        add_feedback(args.profile or active_name(), args.score, args.label, args.event)
     elif args.cmd == "clear-references":
         clear_refs(args.profile or active_name())
     elif args.cmd == "status":
