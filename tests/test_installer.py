@@ -61,6 +61,8 @@ class InstallerTests(unittest.TestCase):
         launcher = self.utility / install.SOURCE_LAUNCHER.name
         self.assertEqual(launcher.read_bytes(), install.SOURCE_LAUNCHER.read_bytes())
         self.assertEqual((self.data / "VERSION").read_text().strip(), install.VERSION)
+        for path in ["backend/moments.py", "backend/preview.py", "backend/scan_queue.py", "resolve/video_crop.lua", "resolve/panel.lua"]:
+            self.assertTrue((self.data / path).is_file())
         self.assertTrue((self.data / "backend/profile.py").is_file())
         self.assertTrue((self.data / "backend/process_utils.py").is_file())
         self.assertTrue((self.data / "resolve/windows_process.lua").is_file())

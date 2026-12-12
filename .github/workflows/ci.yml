@@ -42,8 +42,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends luajit
           luajit -b resolve_lua/launcher/ClipTimbre.lua /dev/null
+          luajit -b resolve_lua/panel.lua /dev/null
           luajit -b resolve_lua/streamer_voice_common.lua /dev/null
           luajit tests/windows_process_smoke.lua
+          luajit tests/review_markers.lua
+          luajit tests/video_crop.lua
+          luajit tests/checks.lua
 
   release:
     name: Publish tagged release

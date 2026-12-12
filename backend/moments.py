@@ -1,0 +1,218 @@
+"""Local transcript lookup, motion repeats and audio reaction candidates."""
+from __future__ import annotations
+
+import argparse
+from bisect import bisect_left, bisect_right
+from collections import defaultdict, deque
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from process_utils import NO_WINDOW
+from video_pauses import parse_crop, picture_filters
+
+
+def tokens(text):
+    return re.findall(r"[^\W_]+", text.casefold().replace("ё", "е"))
+
+
+def search(report, query):
+    needle = tokens(query)
+    if not needle:
+        return
+    words = report.get("words") or [(s["start"], s["end"], s["text"]) for s in report["segments"]]
+    index = [(token, start, end) for start, end, text in words for token in tokens(text)]
+    n = len(needle)
+    for i, (word, start, _) in enumerate(index):
+        if word != needle[0] or [w[0] for w in index[i:i+n]] != needle:
+            continue
+        if any(index[j][1] - index[j-1][2] > 2 for j in range(i+1, i+n)):
+            continue
+        context = " ".join(w[0] for w in index[max(0, i-4):i+n+5])
+        yield start, index[i+n-1][2], "Phrase", 0, context
+
+
+def repeats(sequences):
+    """Match runs of six or more moving frames sampled at 2 fps."""
+    import numpy as np
+
+    # Index small bands of each frame's difference hash. Verify candidates
+    # using the pixels, temporal changes and a consistent delay.
+    lookup = defaultdict(lambda: deque(maxlen=32))
+    frames, times, groups = [], [], []
+    for group, (origin, sequence) in enumerate(sorted(sequences, key=lambda x: x[0])):
+        for j, frame in enumerate(sequence):
+            times.append(origin + j / 2)
+            frames.append(frame)
+            groups.append(group)
+    if len(frames) < 12:
+        return
+    data = np.asarray(frames, dtype=np.float32).reshape(-1, 9, 16)
+    hashes = np.packbits(data[:, :, 1:] > data[:, :, :-1], axis=2).reshape(len(data), -1)
+    changes = np.abs(np.diff(data, axis=0)).mean(axis=(1, 2))
+    skip = 0
+    for i, row in enumerate(hashes):
+        candidates = set()
+        for band, key in enumerate(row):
+            bucket = lookup[band, int(key)]
+            if i >= skip:
+                candidates.update(bucket)
+            bucket.append(i)
+        if i < skip or i+6 > len(data) or groups[i] != groups[i+5]:
+            continue
+        if np.count_nonzero(changes[i:i+5] >= 2.5) < 3:
+            continue
+        eligible = [k for k in candidates if times[i]-times[k] >= 3 and groups[k] == groups[k+5]]
+        if not eligible:
+            continue
+        errors = np.abs(data[eligible]-data[i]).mean(axis=(1, 2))
+        for idx in errors.argsort()[:10]:
+            if errors[idx] > 6:
+                break
+            k = eligible[idx]
+            if np.count_nonzero(changes[k:k+5] >= 2.5) < 3:
+                continue
+            length = 0
+            while i+length < len(data) and k+length < i and groups[i+length] == groups[i] and groups[k+length] == groups[k]:
+                if np.abs(data[i+length]-data[k+length]).mean() > 7:
+                    break
+                length += 1
+            if length >= 6:
+                skip = i+length
+                yield times[i], times[i]+length/2, "Replay", 1, f"Earlier at {times[k]:.2f} s"
+                break
+
+
+def sample_video(clips, filters):
+    import imageio_ffmpeg
+    import numpy as np
+
+    sequences = []
+    for clip in clips:
+        proc = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-threads", "2",
+             "-ss", str(clip["source_offset"]), "-t", str(clip["duration"]), "-i", clip["path"],
+             "-map", "0:v:0", "-an", "-vf", ",".join(filters + ["scale=16:9:flags=area"]),
+             "-pix_fmt", "gray", "-f", "rawvideo", "-"], stdout=subprocess.PIPE, creationflags=NO_WINDOW)
+        if not proc.returncode and proc.stdout:
+            sequences.append((clip["timeline_start"], np.frombuffer(proc.stdout, dtype=np.uint8).reshape(-1, 9, 16)))
+    if not sequences:
+        raise RuntimeError("No video could be sampled")
+    return sequences
+
+
+def reactions(audio):
+    """Find unusually loud voiced bursts and rhythmic laugh-like envelopes."""
+    import numpy as np
+
+    # 50 ms RMS, limiting temporary allocations on multi-hour timelines.
+    size = len(audio) // 800
+    if size < 12:
+        return
+    blocks = audio[:size*800].reshape(size, 800)
+    db = 10*np.log10(np.maximum(1e-10, np.einsum("ij,ij->i", blocks, blocks) / 800))
+    audible = db[db > -55]
+    if not len(audible):
+        return
+    # Background music can dominate the median and turn ordinary syllables
+    # into peaks. Use the upper quartile with limits for quiet or loud mixes.
+    threshold = max(-32, min(-10, float(np.percentile(audible, 75)) + 7))
+    peaks = np.flatnonzero(db > threshold)
+    for group in np.split(peaks, np.flatnonzero(np.diff(peaks) > 9)+1):
+        if len(group) < 4:
+            continue
+        a, b = int(group[0]), int(group[-1])+1
+        if b-a > 220:
+            continue
+        envelope = db[a:b]
+        if envelope.max() < threshold + 3:
+            continue
+        bursts = np.split(group, np.flatnonzero(np.diff(group) > 1)+1)
+        gaps = np.diff([part[0] for part in bursts])
+        laugh = (len(gaps) >= 3 and 3 <= np.median(gaps) <= 8 and
+                 np.std(gaps) <= 2 and np.percentile(envelope, 85)-np.percentile(envelope, 15) > 6)
+        # Reject sustained tones and very short transients.
+        if not laugh and (np.std(envelope) < 1.0 or len(group) < 6):
+            continue
+        strength = min(1., .35 + (float(envelope.max())-threshold)/22 + min(len(group), 30)/100)
+        kind = "Laughter?" if laugh else "Shout?"
+        yield a/20, b/20, kind, strength, "Rhythmic bursts" if laugh else "Loud vocal peak"
+
+
+def highlights(events, duration, votes):
+    # A small prior keeps one vote from dominating the entire list.
+    weights = defaultdict(list)
+    for label, vote in votes:
+        weights[label].append(1 if vote == "keep" else -1)
+    ranked = []
+    times = defaultdict(list)
+    for event in sorted(events):
+        times[event[2]].append(event[0])
+    for start, end, kind, score, detail in events:
+        crowd = sum(bisect_right(points, start+6)-bisect_left(points, start-6)
+                    for category, points in times.items() if category != kind)
+        history = weights[kind]
+        score += .32*sum(history)/(3+len(history)) + min(.25, crowd*.12)
+        ranked.append((score, start, end, kind, detail))
+    chosen = []
+    for score, start, end, kind, detail in sorted(ranked, reverse=True):
+        if any(abs(start-t) < 15 for t in chosen):
+            continue
+        chosen.append(start)
+        yield max(0, start-7), min(duration, end+4), "Highlight", score, f"{kind} · {detail}"
+        if len(chosen) >= 30:
+            break
+
+
+def as_tsv(rows):
+    for start, end, kind, score, detail in rows:
+        yield f"{start:.4f}\t{end:.4f}\t{kind}\t{score:.4f}\t{' '.join(detail.split())}"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--search")
+    parser.add_argument("--query")
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--audio", type=Path)
+    parser.add_argument("--input-offset", type=float, default=0)
+    parser.add_argument("--input-duration", type=float)
+    parser.add_argument("--video", type=Path)
+    parser.add_argument("--crop", default="0,0,100,100")
+    parser.add_argument("--ignore-corners", action="store_true")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--highlights", action="store_true")
+    parser.add_argument("--votes", type=Path)
+    parser.add_argument("--duration", type=float)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.search:
+        sys.stdout.reconfigure(encoding="utf-8")
+        print("\n".join(as_tsv(search(json.loads(Path(args.search).read_text(encoding="utf-8")), args.query))))
+        return
+    events = []
+    if args.video:
+        filters = picture_filters(parse_crop(args.crop), args.ignore_corners, [parse_crop(v, 2) for v in args.exclude], fps=2)
+        clips = json.loads(args.video.read_text(encoding="utf-8"))["clips"]
+        events.extend(repeats(sample_video(clips, filters)))
+    if args.audio or args.manifest:
+        from timeline_audio import decode_mono_16k, load_manifest_mono_16k
+        load = load_manifest_mono_16k if args.manifest else decode_mono_16k
+        audio = load(args.manifest or args.audio, args.input_offset, args.input_duration)
+        events.extend(reactions(audio))
+    results = sorted(events)
+    if args.highlights:
+        votes = []
+        if args.votes and args.votes.exists():
+            for line in args.votes.read_text(encoding="utf-8").splitlines()[-200:]:
+                pair = line.split("\t")
+                if len(pair) == 2 and pair[1] in ("keep", "skip"):
+                    votes.append(pair)
+        results = list(highlights(events, args.duration, votes)) + results
+    args.output.write_text("\n".join(as_tsv(results))+"\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

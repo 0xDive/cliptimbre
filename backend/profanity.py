@@ -14,6 +14,8 @@ from directed_insults import DEFAULT_INSULT_RULES, classify_personal_insults
 
 
 MIN_CENSOR_CONFIDENCE = 0.55
+_LEGACY_BLYA = r"\bбл(?:я|ять|ядь|ядина|ядский)\w*\b"
+_LEGACY_EB = r"\b(?:еба|ебать|ебан|ебуч|ебл|ебну|ебош|ебись)\w*\b"
 PROFANITY = {"strong_profanity", "moderate_profanity"}
 
 
@@ -32,6 +34,16 @@ class Rule:
     patterns: tuple[re.Pattern[str], ...]
 
 
+def normalize_pattern(pattern: str) -> str:
+    # The original bundled rule also consumed бляшка, бляха and блямба.
+    # Restrict that exact legacy expression without rewriting custom files.
+    if pattern == _LEGACY_BLYA:
+        return r"\bбля(?!ш|х|мб)\w*\b"
+    if pattern == _LEGACY_EB:
+        return pattern + r"|\bуебищ(?:е|а|у|ем|ами|ах|н(?:о|а|ый|ая|ое|ые|ого|ую|ых))\b"
+    return pattern.replace("ё", "е").replace("Ё", "Е")
+
+
 def load_rules(path: Path) -> list[Rule]:
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     raw_rules = list(payload.get("rules") or [])
@@ -47,10 +59,8 @@ def load_rules(path: Path) -> list[Rule]:
         if severity not in {"review", "high"}:
             raise ValueError(f"Rule {key}: severity must be review or high")
         try:
-            patterns = tuple(
-                re.compile(pattern.replace("ё", "е").replace("Ё", "Е"), re.IGNORECASE)
-                for pattern in raw.get("patterns") or []
-            )
+            patterns = tuple(re.compile(normalize_pattern(pattern), re.IGNORECASE)
+                             for pattern in raw.get("patterns") or [])
         except re.error as exc:
             raise ValueError(f"Rule {key}: {exc}") from exc
         if patterns:
@@ -105,14 +115,64 @@ def phrases(words: list[dict]):
         yield words[start:]
 
 
-def match_phrase(words: list[dict], rules: list[Rule]) -> list[dict]:
+# Only try to reassemble familiar stems. The full result must still match
+# a profanity rule from the user's dictionary, never a substring.
+_REPAIR_STEM = re.compile(
+    r"(?:(?:за|на|вы|по|про|от|пере|раз|у|о|съ)?еб|бля|сук|ху[йеяюи]|[оа]ху|пизд|"
+    r"дерьм|говн|fuck|shit|bitch|motherfuck|bullshit)"
+)
+_STRETCH = re.compile(r"([аеёиоуыэюяaeiou])\1+")
+_LOOKALIKES = str.maketrans("abcehkmoptxy", "авсенкмортху")
+
+
+def repaired_matches(words: list[dict], rules: list[Rule], covered: set[int]):
+    patterns = [(rule, pattern) for rule in rules if rule.category in PROFANITY for pattern in rule.patterns]
+    if not patterns:
+        return
+    i = 0
+    while i < len(words):
+        first = words[i]
+        joined = ""
+        for j in range(i, min(i + 3, len(words))):
+            if j in covered:
+                break
+            token = words[j]
+            if j > i:
+                prev = words[j - 1]
+                if (not -0.02 <= token["start"] - prev["end"] <= 0.12
+                        or token["end"] - first["start"] > 1.2
+                        or prev["word"].rstrip("-")[-1:] in {",", ":", ";", "!", "?", ".", "…"}):
+                    break
+            if token["norm"] == "-":
+                break
+            joined += token["norm"].replace("-", "")
+            if not joined.isalpha() or len(joined) > 24:
+                break
+            candidate = _STRETCH.sub(r"\1", joined)
+            if not candidate.isascii():
+                candidate = candidate.translate(_LOOKALIKES)
+            if not _REPAIR_STEM.match(candidate):
+                continue
+            if j == i and candidate == first["norm"]:
+                continue
+            rule = next((rule for rule, pattern in patterns if pattern.fullmatch(candidate)), None)
+            if rule is not None:
+                yield i, j + 1, rule, candidate, True
+                i = j
+                break
+        i += 1
+
+
+def phrase_matches(words: list[dict], rules: list[Rule]):
+    # Keep the original token stream intact for user-defined phrases and
+    # context. Recovered spellings must never replace a direct match.
+    covered = set()
     starts, ends, cursor = [], [], 0
     for word in words:
         starts.append(cursor)
         ends.append(cursor + len(word["norm"]))
         cursor = ends[-1] + 1
     text = " ".join(word["norm"] for word in words)
-    events = []
     for rule in rules:
         for pattern in rule.patterns:
             for match in pattern.finditer(text):
@@ -120,28 +180,37 @@ def match_phrase(words: list[dict], rules: list[Rule]) -> list[dict]:
                 last = bisect_left(starts, match.end())
                 if last <= first or match.start() == match.end():
                     continue
-                tokens = words[first:last]
-                confidence = min(word["probability"] for word in tokens)
-                quote_context = " ".join(word["word"] for word in words[max(0, first - 8):first])
-                quote_context += re.match(r"^\W*", tokens[0]["word"]).group()
-                events.append({
-                    "start": tokens[0]["start"],
-                    "end": max(word["end"] for word in tokens),
-                    "severity": rule.severity,
-                    "category": rule.category,
-                    "rule": rule.id,
-                    "label": rule.label,
-                    "phrase": match.group().strip(),
-                    "context": " ".join(word["word"] for word in words[max(0, first - 8):last + 8]),
-                    "confidence": confidence,
-                    "auto_censor": confidence >= MIN_CENSOR_CONFIDENCE,
-                    "_before": [word["norm"] for word in words[max(0, first - 4):first]],
-                    "_after": [word["norm"] for word in words[last:last + 4]],
-                    "_quoted": any(
-                        quote_is_open(quote_context, opening, closing)
-                        for opening, closing in (("«", "»"), ("“", "”"), ('"', '"'))
-                    ),
-                })
+                if rule.category in PROFANITY:
+                    covered.update(range(first, last))
+                yield first, last, rule, match.group().strip(), False
+    yield from repaired_matches(words, rules, covered)
+
+
+def match_phrase(words: list[dict], rules: list[Rule]) -> list[dict]:
+    events = []
+    for first, last, rule, phrase, reconstructed in phrase_matches(words, rules):
+        tokens = words[first:last]
+        confidence = min(word["probability"] for word in tokens)
+        quote_context = " ".join(word["word"] for word in words[max(0, first - 8):first])
+        quote_context += re.match(r"^\W*", tokens[0]["word"]).group()
+        events.append({
+            "start": tokens[0]["start"],
+            "end": max(word["end"] for word in tokens),
+            "severity": rule.severity,
+            "category": rule.category,
+            "rule": rule.id,
+            "label": rule.label,
+            "phrase": phrase,
+            "context": " ".join(word["word"] for word in words[max(0, first - 8):last + 8]),
+            "confidence": confidence,
+            "auto_censor": confidence >= MIN_CENSOR_CONFIDENCE and not reconstructed,
+            "_before": [word["norm"] for word in words[max(0, first - 4):first]],
+            "_after": [word["norm"] for word in words[last:last + 4]],
+            "_quoted": any(
+                quote_is_open(quote_context, opening, closing)
+                for opening, closing in (("«", "»"), ("“", "”"), ('"', '"'))
+            ),
+        })
     return events
 
 

@@ -18,6 +18,7 @@ import torch.nn.functional as F
 from silero_vad import get_speech_timestamps, load_silero_vad
 from speechbrain.inference.speaker import SpeakerRecognition
 
+from speaker_evidence import guard_boundaries, matching_windows, reference_weights
 from timeline_audio import decode_mono_16k, load_manifest_mono_16k, source_identity
 
 SAMPLE_RATE = 16000
@@ -104,8 +105,16 @@ def centroid_reference_embedding(model: SpeakerRecognition, references: list[tor
     if not embeddings:
         raise RuntimeError("No usable reference embeddings")
     stacked = torch.cat(embeddings, dim=0)
-    centroid = F.normalize(stacked.mean(dim=0, keepdim=True), dim=-1)
-    return centroid.cpu()
+    if len(embeddings) >= 4:
+        # Dot each unit vector with the sum of the others in linear space.
+        others = stacked.sum(dim=0, keepdim=True) - stacked
+        affinities = (stacked * others).sum(dim=-1) / (len(embeddings) - 1)
+        weights = reference_weights(affinities.tolist())
+        reduced = sum(weight < 1 for weight in weights)
+        if reduced:
+            log(f"reduced weight for {reduced} of {len(weights)} atypical voice samples")
+            stacked = stacked * stacked.new_tensor(weights).unsqueeze(1)
+    return F.normalize(stacked.mean(dim=0, keepdim=True), dim=-1).cpu()
 
 
 def window_metadata(
@@ -158,7 +167,7 @@ def window_batches(
 def evidence_hits(meta: list[dict], scores: list[float], threshold: float, hop_seconds: float) -> list[dict]:
     if not meta:
         return []
-    positive = [float(score) >= threshold for score in scores]
+    positive = matching_windows(meta, scores, threshold)
     half_cell = max(0.01, float(hop_seconds) * 0.5)
     hits: list[dict] = []
 
@@ -595,11 +604,11 @@ def refine_segment_boundaries(
             window_seconds=window_seconds, threshold_relax=threshold_relax, min_contrast=min_contrast,
         )
 
-        # Never collapse a valid region because one local probe was noisy.
-        if new_end <= new_start + 0.08:
-            new_start, new_end = original_start, original_end
-            start_method = end_method = "coarse"
-            start_contrast = end_contrast = None
+        guarded_start, guarded_end = guard_boundaries(segments, idx - 1, new_start, new_end)
+        if guarded_start != new_start:
+            new_start, start_method, start_contrast = guarded_start, "coarse", None
+        if guarded_end != new_end:
+            new_end, end_method, end_contrast = guarded_end, "coarse", None
 
         item = dict(seg)
         item["start"] = new_start
@@ -804,7 +813,11 @@ def main() -> int:
     scores = similarity_scores(ref_emb, timeline_embeddings)
     hits = evidence_hits(window_meta, scores, args.threshold, args.hop)
     segments = merge_hits(hits, args.merge_gap, speech)
-    speech_matches = [{"start": segment["start"], "end": segment["end"]} for segment in segments]
+    # Interpolated windows improve the displayed regions but are not independent
+    # speaker evidence for automatic pause cuts.
+    confirmed = [hit for hit in hits if hit["score"] >= args.threshold]
+    confirmed_segments = segments if len(confirmed) == len(hits) else merge_hits(confirmed, args.merge_gap, speech)
+    speech_matches = [{"start": segment["start"], "end": segment["end"]} for segment in confirmed_segments]
     for segment in segments:
         segment["start"] = max(0.0, segment["start"] - args.pad_before)
         segment["end"] = min(duration, segment["end"] + args.pad_after)

@@ -4,10 +4,6 @@ A DaVinci Resolve Studio panel for finding a selected voice, shortening pauses a
 
 [Русский](README.ru.md) · [GitHub](https://github.com/0xDive/cliptimbre) · [Releases](https://github.com/0xDive/cliptimbre/releases) · [Telegram](https://t.me/dev_dive)
 
-![ClipTimbre with Voice expanded in DaVinci Resolve Studio](docs/screenshots/dashboard.png)
-
-[Settings screenshot](docs/screenshots/settings.png)
-
 ## Install and uninstall
 
 Install **DaVinci Resolve Studio 21** and **Python 3.12** (**3.11** on Intel Macs). On Windows on Arm, use x64 Python. Close Resolve before installing or uninstalling.
@@ -28,17 +24,32 @@ On Linux, use `zenity` for dialogs. Ripple Delete inside clips requires X11 and 
 
 ## Use
 
-Click a section header to expand or collapse its tools.
+Start with **Analyze → Check sources**. Double-click an issue to locate missing video on the selected track or audio that needs a render. Select checks and click **Run selected**. The background queue runs one check at a time. Voice requires a saved or temporary sample. Speech pauses require Voice in the same run or compatible results from this timeline. Wait for any required Resolve audio export. The scan makes no cuts.
 
-1. **Voice.** Select a voice profile or create one under **Manage profiles**. Save samples in the active profile or set a temporary reference from the playhead. **Find voice** marks matches, including short speech windows. **Correct match** and **Wrong match** calibrate the profile threshold.
-2. **Pauses.** After finding matches, mark and review pauses before running **Tighten pauses**. Long pauses, uncertain speakers and cuts near voice-region boundaries are marked for manual review. Tightening creates a timeline backup by default and uses native Ripple Delete at clip boundaries.
-3. **Video playback.** In **Pauses**, choose the video track and select **Mark possible video pauses**. In supported file-backed clips, the scan marks still intervals of at least 1.2 seconds followed by motion. Use **Crop %** as `x,y,width,height` to scan only the video area in a recording with a webcam overlay. The paired markers are candidates for review.
-4. **YouTube Safety.** Scan the current timeline with local Whisper transcription. Select a flagged phrase to read its context. **Rebuild markers** reapplies the saved scan without transcribing again. Uncertain transcriptions and clusters of repeated profanity are marked for manual review. **Edit risk rules** opens the local dictionary, which you can customize.
+After audio export, you can close the panel and let the scan run in the background. Reopen ClipTimbre on the original timeline with the same voice profile to check progress and apply results. If the edit changed, ClipTimbre waits for the original layout.
+
+**Pause** keeps completed checks and transcript chunks of up to three minutes each. **Resume** continues from the last checkpoint. The unfinished chunk or other unfinished check runs again. **Cancel scan** and **Discard** remove the current scan's temporary results.
+
+**Save preset** stores checks, track, masks, transcription and pause settings for the current voice profile. Switching profiles restores the checks and areas. **Load preset** also applies the stored settings while preserving a feedback-calibrated threshold.
+In Voice and Pauses, the strip above the list shows where markers fall on the timeline. Double-click a row to jump to the start of a region. Click **Refresh** after editing markers manually.
+
+1. **Voice.** Select a voice profile or create one under **Manage profiles**. Position the playhead over clear speech. Click **Add sample** to save it to the active profile or **Set temporary reference** to use it on the current timeline. **Find voice** marks matches, including short speech windows. With at least four samples and a consistent majority, atypical recordings have less influence on the profile. The **Similarity** column shows how closely each match resembles the reference. **Correct match** and **Wrong match** calibrate the profile threshold using the match at the playhead.
+2. **Pauses.** After finding matches, click **Mark pauses**. **Proposed cut** shows how much time **Tighten short pauses** would remove. Rows marked **Review** appear in beige on the strip and require manual review. Tightening creates a timeline backup by default and uses native Ripple Delete at clip boundaries.
+3. **Video playback.** In **Pauses**, choose the video track and select **Mark video pauses**. In supported file-backed clips, the scan marks still intervals of at least 1.2 seconds with motion before and after the hold. Choose **Select area…**, drag a box on the source frame, then click **Use area**. Drag inside the box to move it or drag its edges to resize it. **Full frame** resets the box. If the playhead is outside supported footage, a sample from the nearest supported clip appears. The box applies to all supported clips on that track. Switch to **Exclude zones**, draw up to eight boxes over overlays, or select a box and click **Remove**. Save a preset to reuse the areas. It only affects detection. Enable **Ignore corners** to mask all four corners of that area when a webcam overlay keeps moving. The paired markers are candidates for review.
+4. **YouTube Safety.** Scan the current timeline with local Whisper transcription. Select a flagged phrase to read its context. **Rebuild markers** reapplies the saved scan without transcribing again. Reconstructed words (including split or stretched spellings), uncertain transcriptions and clusters of repeated profanity are marked for manual review and excluded from automatic censoring. **Edit risk rules** opens the local dictionary, which you can customize.
 5. **Auto Censor.** Choose **Beep**, **Smooth Mute** or **Timeline Mute** to create a processed timeline copy from eligible findings. Timeline Mute keeps separate tracks and adds fades when audio can be mapped to the source. Keep the generated WAV files while the project references them.
+
+### Search and preview
+
+- In **Moments**, type a phrase and press Enter to search the latest **Transcript & safety** or **YouTube Safety** transcript. New reports use word times. Older reports jump to the beginning of a segment.
+- **Replays** matches moving sequences of at least three seconds. **Reactions** flags possible shouts and laughter using volume and rhythm. Music and effects can trigger false matches. **Highlights** ranks up to 30 suggestions with context from reactions and any replays found. **More like this** and **Less like this** adjust future rankings for that profile. Suggestions last for the current panel session.
+- Select a speech pause in **Pauses** or open **Review video pauses**. **Preview** opens a local MP4 with three seconds of context on each side in ffplay or the system player. For holds over 25 seconds it shows both edges. It uses selected track footage and accessible source audio without Resolve effects. Missing sources can result in black or silent sections. Previews older than an hour are removed on the next preview.
 
 **Settings → Diagnostics → Open data folder** opens the settings and reports. Set `"audio_source_mode": "render"` in `config.json` to analyze the processed Resolve mix.
 
 Open **About & updates** in the top-right corner of the panel. **Check for updates** compares your installed version with the latest stable GitHub release. The panel remembers the result and shows **Update available** in the header when it finds a newer version. **Open release** opens downloads and installation instructions. **Project links** contains shortcuts to GitHub and Telegram.
+
+Previous interface · [Main window](docs/screenshots/dashboard.png) · [Settings](docs/screenshots/settings.png)
 
 ## Development and releases
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -287,6 +288,48 @@ def iter_overlapped_chunks(audio: np.ndarray, chunk_seconds: float, overlap_seco
         logical_start = logical_end
 
 
+def transcribe_chunks(audio, args, status_path, engine, device, model, decode):
+    """Reuse only complete chunks from this scan, including their overlap context."""
+    folder = getattr(args, "checkpoint_dir", None)
+    seconds = min(args.chunk_seconds, 180) if folder else args.chunk_seconds
+    duration = audio.size / SAMPLE_RATE
+    segments = []
+    language = probability = None
+    for index, (start, end, offset, chunk) in enumerate(iter_overlapped_chunks(audio, seconds)):
+        saved = None
+        if folder:
+            path = Path(folder) / f"{index:06d}.json"
+            key = [1, engine, device, model, args.language, args.compute_type, start, end, offset,
+                   hashlib.sha256(memoryview(chunk)).hexdigest()]
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+                if entry.get("key") == key and isinstance(entry.get("segments"), list):
+                    saved = entry
+            except (OSError, ValueError, AttributeError):
+                pass
+        t0 = time.monotonic()
+        if saved is None:
+            result = decode(chunk)
+            records = normalize_result_segments(
+                result.get("segments") or [], offset=offset, keep_start=start,
+                keep_end=None if end >= duration - 1e-6 else end,
+            )
+            saved = {"segments": records, "language": result.get("language"),
+                     "probability": result.get("language_probability")}
+            if folder:
+                atomic_json(path, dict(saved, key=key))
+        else:
+            log(f"resumed saved transcript: {start:.1f}-{end:.1f}s")
+        segments.extend(saved["segments"])
+        if not language:
+            language, probability = saved.get("language"), saved.get("probability")
+        log(f"transcription progress: {end:.0f}/{duration:.0f}s ({100*end/duration:.1f}%) "
+            f"engine={engine} chunk={time.monotonic()-t0:.1f}s")
+        write_status(status_path, "transcribing", engine=engine, device=device, model=model,
+                     progress_seconds=end, duration_seconds=duration)
+    return segments, language, probability
+
+
 def transcribe_mlx(audio: np.ndarray, args, status_path: Path | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     import mlx_whisper
 
@@ -298,41 +341,13 @@ def transcribe_mlx(audio: np.ndarray, args, status_path: Path | None) -> tuple[l
         log("HF token: not set (safe; only first model download may be rate-limited)")
     write_status(status_path, "loading_model", engine="mlx", device="metal", model=repo, progress_seconds=0.0, duration_seconds=duration)
 
-    segments: list[dict[str, Any]] = []
-    detected_language: str | None = language_arg
-    first = True
-    for logical_start, logical_end, physical_start, chunk in iter_overlapped_chunks(audio, args.chunk_seconds):
-        if first:
-            log("MLX first chunk includes model download/load if the model is not cached yet")
-        else:
-            write_status(status_path, "transcribing", engine="mlx", device="metal", model=repo, progress_seconds=logical_start, duration_seconds=duration)
-        t0 = time.monotonic()
-        # mlx-whisper currently does not implement beam-search decoding in the
-        # released package. Passing beam_size causes DecodingTask to raise
-        # NotImplementedError before the first chunk is transcribed. Use the
-        # native temperature fallback / greedy path instead.
-        result = mlx_whisper.transcribe(
-            chunk,
-            path_or_hf_repo=repo,
-            language=language_arg,
-            word_timestamps=True,
-            condition_on_previous_text=False,
-            fp16=True,
-            verbose=None,
+    def decode(chunk):
+        return mlx_whisper.transcribe(
+            chunk, path_or_hf_repo=repo, language=language_arg, word_timestamps=True,
+            condition_on_previous_text=False, fp16=True, verbose=None,
         )
-        detected_language = detected_language or result.get("language")
-        normalized = normalize_result_segments(
-            result.get("segments") or [],
-            offset=physical_start,
-            keep_start=logical_start,
-            keep_end=None if logical_end >= duration - 1e-6 else logical_end,
-        )
-        segments.extend(normalized)
-        elapsed = time.monotonic() - t0
-        log(f"transcription progress: {logical_end:.0f}/{duration:.0f}s ({100.0*logical_end/max(duration,1e-9):.1f}%) engine=mlx chunk={elapsed:.1f}s")
-        write_status(status_path, "transcribing", engine="mlx", device="metal", model=repo, progress_seconds=logical_end, duration_seconds=duration)
-        first = False
 
+    segments, detected_language, _ = transcribe_chunks(audio, args, status_path, "mlx", "metal", repo, decode)
     return segments, {
         "engine": "mlx",
         "device": "metal",
@@ -357,33 +372,15 @@ def transcribe_torch_whisper(audio: np.ndarray, args, status_path: Path | None, 
     model = whisper.load_model(args.model, device=device, download_root=str(model_dir))
     log(f"Whisper model ready: engine=torch-whisper device={device} load={time.monotonic()-t0:.1f}s")
 
-    segments: list[dict[str, Any]] = []
-    detected_language: str | None = language_arg
-    for logical_start, logical_end, physical_start, chunk in iter_overlapped_chunks(audio, args.chunk_seconds):
-        write_status(status_path, "transcribing", engine="torch-whisper", device=device, model=args.model, progress_seconds=logical_start, duration_seconds=duration)
-        t1 = time.monotonic()
-        result = model.transcribe(
-            chunk,
-            language=language_arg,
-            word_timestamps=True,
-            condition_on_previous_text=False,
-            beam_size=5,
-            fp16=(device == "cuda"),
-            verbose=None,
+    def decode(chunk):
+        return model.transcribe(
+            chunk, language=language_arg, word_timestamps=True, condition_on_previous_text=False,
+            beam_size=5, fp16=(device == "cuda"), verbose=None,
         )
-        detected_language = detected_language or result.get("language")
-        segments.extend(
-            normalize_result_segments(
-                result.get("segments") or [],
-                offset=physical_start,
-                keep_start=logical_start,
-                keep_end=None if logical_end >= duration - 1e-6 else logical_end,
-            )
-        )
-        elapsed = time.monotonic() - t1
-        log(f"transcription progress: {logical_end:.0f}/{duration:.0f}s ({100.0*logical_end/max(duration,1e-9):.1f}%) engine=torch-whisper chunk={elapsed:.1f}s")
-        write_status(status_path, "transcribing", engine="torch-whisper", device=device, model=args.model, progress_seconds=logical_end, duration_seconds=duration)
 
+    segments, detected_language, _ = transcribe_chunks(
+        audio, args, status_path, "torch-whisper", device, args.model, decode,
+    )
     if device == "cuda":
         try:
             torch.cuda.empty_cache()
@@ -437,35 +434,24 @@ def transcribe_faster(audio: np.ndarray, args, status_path: Path | None, request
             raise
 
     language = None if not args.language or args.language.lower() == "auto" else args.language
-    segments_iter, info = model.transcribe(
-        audio,
-        language=language,
-        beam_size=5,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 300},
-        condition_on_previous_text=True,
-    )
-    write_status(status_path, "transcribing", engine="faster-whisper", device=device, model=args.model, progress_seconds=0.0, duration_seconds=duration)
-    segments: list[dict[str, Any]] = []
-    last_report = -60.0
-    for segment in segments_iter:
-        rec = normalize_faster_segment(segment)
-        if rec:
-            segments.append(rec)
-        pos = float(getattr(segment, "end", 0.0) or 0.0)
-        if pos >= last_report + 60.0:
-            log(f"transcription progress: {pos:.0f}/{duration:.0f}s ({100.0*pos/max(duration,1e-9):.1f}%) engine=faster-whisper")
-            write_status(status_path, "transcribing", engine="faster-whisper", device=device, model=args.model, progress_seconds=pos, duration_seconds=duration)
-            last_report = pos
-    write_status(status_path, "transcribing", engine="faster-whisper", device=device, model=args.model, progress_seconds=duration, duration_seconds=duration)
 
+    def decode(chunk):
+        iterator, info = model.transcribe(
+            chunk, language=language, beam_size=5, word_timestamps=True, vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 300}, condition_on_previous_text=True,
+        )
+        return {"segments": [rec for seg in iterator if (rec := normalize_faster_segment(seg))],
+                "language": info.language, "language_probability": info.language_probability}
+
+    segments, detected_language, probability = transcribe_chunks(
+        audio, args, status_path, "faster-whisper", device, args.model, decode,
+    )
     return segments, {
         "engine": "faster-whisper",
         "device": device,
         "compute_type": compute_type,
-        "language": str(info.language or language or "unknown"),
-        "language_probability": float(info.language_probability) if info.language_probability is not None else None,
+        "language": str(detected_language or language or "unknown"),
+        "language_probability": float(probability) if probability is not None else None,
         "model_runtime_name": args.model,
     }
 
@@ -578,6 +564,7 @@ def run_worker(args) -> int:
         "category_counts": counts,
         "events": events,
         "transcript": transcript_text,
+        "words": [[w["start"], w["end"], w["word"]] for s in segment_records for w in s.get("words", [])],
         "segments": [{"start": s["start"], "end": s["end"], "text": s["text"]} for s in segment_records],
     }
 
@@ -711,6 +698,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--engine", default="auto", help="auto, mlx, torch-whisper, faster-whisper")
     p.add_argument("--device", default="auto")
     p.add_argument("--compute-type", default=None)
+    p.add_argument("--checkpoint-dir", type=Path)
     p.add_argument("--chunk-seconds", type=float, default=600.0)
     p.add_argument("--stall-timeout-seconds", type=float, default=900.0)
     p.add_argument("--model-load-timeout-seconds", type=float, default=1800.0)

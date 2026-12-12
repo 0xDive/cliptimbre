@@ -448,6 +448,24 @@ local function marker_field(data, key)
     return tostring(data[key] or "")
 end
 
+-- Lists, jumps and marker actions must recognize the same legacy markers.
+local function review_kind(data)
+    local custom = marker_field(data, "customData")
+    local name = marker_field(data, "name")
+    if custom == MARKER_CUSTOM or name:find(MARKER_PREFIX .. " STREAMER", 1, true) == 1 then
+        return "matches"
+    end
+    if custom == PAUSE_CUSTOM or custom == PAUSE_REVIEW_CUSTOM or
+        name:find(MARKER_PREFIX .. " PAUSE", 1, true) == 1 or name:find(MARKER_PREFIX .. " LONG PAUSE", 1, true) == 1 then
+        return "pauses"
+    end
+end
+
+local function match_score(data)
+    return tonumber(marker_field(data, "note"):match("cosine similarity:%s*([%d%.%-]+)")) or
+        tonumber(marker_field(data, "name"):match("([%d%.%-]+)%s*$"))
+end
+
 local function delete_markers(timeline, kind)
     local deleted = 0
     local markers = timeline:GetMarkers() or {}
@@ -455,12 +473,10 @@ local function delete_markers(timeline, kind)
         local name = marker_field(data, "name")
         local custom = marker_field(data, "customData")
         local should = false
-        if kind == "matches" then
-            should = (custom == MARKER_CUSTOM) or (name:sub(1, #MARKER_PREFIX + 9) == MARKER_PREFIX .. " STREAMER")
+        if kind == "matches" or kind == "pauses" then
+            should = review_kind(data) == kind
         elseif kind == "reference" then
             should = (custom == REF_CUSTOM) or (name:sub(1, #MARKER_PREFIX + 10) == MARKER_PREFIX .. " REFERENCE")
-        elseif kind == "pauses" then
-            should = (custom == PAUSE_CUSTOM) or (custom == PAUSE_REVIEW_CUSTOM) or (name:sub(1, #MARKER_PREFIX + 6) == MARKER_PREFIX .. " PAUSE") or (name:sub(1, #MARKER_PREFIX + 11) == MARKER_PREFIX .. " LONG PAUSE")
         elseif kind == "video_holds" then
             should = custom == VIDEO_HOLD_CUSTOM
         elseif kind == "youtube" then
@@ -601,14 +617,14 @@ local function timeline_layout(timeline, track_types)
                 add(optional_call(function() return item:GetLeftOffset(true) end))
                 add(optional_call(function() return item:GetSourceEndFrame() end))
                 add(optional_call(function() return item:GetClipEnabled() end))
-                if kind == "audio" then
+                if kind == "audio" or kind == "video" then
                     local media = optional_call(function() return item:GetMediaPoolItem() end)
                     local path = media and optional_call(function() return media:GetClipProperty("File Path") end)
                     if type(path) == "table" then path = path["File Path"] end
                     local speed = optional_call(function() return item:GetProperty("Speed") end)
                     if type(speed) == "table" then speed = speed.Speed or speed.speed end
                     add(path)
-                    add(optional_call(function() return item:GetSourceAudioChannelMapping() end))
+                    if kind == "audio" then add(optional_call(function() return item:GetSourceAudioChannelMapping() end)) end
                     add(speed)
                 end
             end
@@ -627,7 +643,7 @@ local function json_escape(value)
     return v
 end
 
-local function write_timeline_audio_manifest(timeline, fps, path)
+local function write_timeline_audio_manifest(timeline, fps, path, issues)
     local timeline_start = safe_number_call(function() return timeline:GetStartFrame() end) or 0
     local timeline_end = safe_number_call(function() return timeline:GetEndFrame() end)
     if not timeline_end then
@@ -671,13 +687,21 @@ local function write_timeline_audio_manifest(timeline, fps, path)
                         local linked = type(mapping) == "string" and mapping:match('"linked_audio"%s*:%s*{%s*([^%s}])')
                         local muted = type(mapping) == "string" and mapping:match('"mute"%s*:%s*true')
                         local isolation = optional_call(function() return item:GetVoiceIsolationState() end)
+                        local function issue(reason)
+                            if issues then
+                                issues[#issues+1] = {start=((item_start or timeline_start)-timeline_start)/fps, kind="A" .. track,
+                                    detail=reason .. "  ·  " .. tostring(item:GetName())}
+                            end
+                        end
                         if linked or muted or (type(isolation) == "table" and isolation.isEnabled == true) then
                             complete = false
                             unsupported = unsupported + 1
+                            issue("Processed audio · render needed")
                             log("Cut-timeline map requires a render for mapped or processed audio on track " .. tostring(track))
                         elseif speed_num and math.abs(speed_num - 100.0) > 0.01 and math.abs(speed_num - 1.0) > 0.001 then
                             complete = false
                             unsupported = unsupported + 1
+                            issue("Speed changed · render needed")
                             log("Cut-timeline map skipped retimed audio item on track " .. tostring(track))
                         elseif item_start and duration_frames and left and file_path and tostring(file_path) ~= "" and file_exists(tostring(file_path)) then
                             local rel_start = (item_start - timeline_start) / fps
@@ -712,6 +736,7 @@ local function write_timeline_audio_manifest(timeline, fps, path)
                         else
                             complete = false
                             unsupported = unsupported + 1
+                            issue("Media offline or no file mapping")
                             log("Cut-timeline map found an audio item that cannot be mapped to a file source on track " .. tostring(track))
                         end
                     end
@@ -806,7 +831,7 @@ local function wait_seconds(sec)
     end
 end
 
-local function render_timeline_audio(project, timeline, target_dir)
+local function render_timeline_audio(project, timeline, target_dir, defer)
     if project:IsRenderingInProgress() then fail("Wait for the current Resolve render to finish") end
     mkdir_p(target_dir)
     local custom_name = "streamer_voice_timeline"
@@ -876,15 +901,20 @@ local function render_timeline_audio(project, timeline, target_dir)
         if not started then fail("Resolve could not start the temporary audio render with the available codecs") end
 
         notify("Rendering current timeline audio…")
-        local deadline = os.time() + 4 * 60 * 60
-        while project:IsRenderingInProgress() do
-            if os.time() > deadline then
-                pcall(function() project:StopRendering() end)
-                fail("Timeline audio render timed out")
-            end
-            wait_seconds(0.5)
-        end
+        return true
+    end)
+    if not ok then cleanup(); error(result) end
 
+    local deadline = os.time() + 4 * 60 * 60
+    local function collect(cancel)
+        if cancel or os.time() > deadline then
+            local state = project:GetRenderJobStatus(job_id) or {}
+            local label = tostring(state.JobStatus or ""):lower()
+            if label == "rendering" or label == "in progress" then project:StopRendering() end
+            if cancel then return false end
+            fail("Timeline audio render timed out")
+        end
+        if project:IsRenderingInProgress() then return nil end
         local status = project:GetRenderJobStatus(job_id) or {}
         local job_status = tostring(status.JobStatus or ""):lower()
         if job_status ~= "complete" and job_status ~= "completed" then
@@ -899,13 +929,22 @@ local function render_timeline_audio(project, timeline, target_dir)
         end
         log("Temporary timeline audio media: " .. tostring(media))
         return media
-    end)
-    cleanup()
-    if not ok then error(result) end
-    return result
+    end
+    local function poll(cancel)
+        local ready, media = pcall(collect, cancel)
+        if not ready or media ~= nil then cleanup() end
+        if not ready then error(media, 0) end
+        return media
+    end
+    if defer then return nil, poll end
+    while true do
+        local media = poll(false)
+        if media then return media end
+        wait_seconds(0.5)
+    end
 end
 
-local function prepare_timeline_audio_source(project, timeline, fps, run_dir, cfg)
+local function prepare_timeline_audio_source(project, timeline, fps, run_dir, cfg, defer)
     local manifest_path = run_dir .. "/timeline_audio_manifest.json"
     local manifest
     if cfg.audio_source_mode ~= "render" then manifest = write_timeline_audio_manifest(timeline, fps, manifest_path) end
@@ -930,8 +969,9 @@ local function prepare_timeline_audio_source(project, timeline, fps, run_dir, cf
     end
 
     log(manifest and "Cut-timeline source map incomplete; using Resolve audio export" or "Using Resolve audio export from settings")
-    local rendered = render_timeline_audio(project, timeline, run_dir)
+    local rendered, poll = render_timeline_audio(project, timeline, run_dir, defer)
     return {
+        poll = poll,
         kind = "audio",
         mode = "render",
         path = rendered,
@@ -956,7 +996,7 @@ local function run_logged(args)
     return command_ok(os.execute(shell_command(args) .. " >>" .. shell_quote(LOG_PATH) .. " 2>&1"))
 end
 
-local function run_backend(source, state, cfg, out_json, out_tsv, analysis_id)
+local function build_voice_args(source, state, cfg, out_json, out_tsv, analysis_id)
     if not file_exists(VENV_PYTHON) then fail("Python environment not found. Re-run the ClipTimbre installer") end
     if not file_exists(BACKEND_PATH) then fail("Voice backend not found. Re-run the ClipTimbre installer") end
 
@@ -1009,6 +1049,11 @@ local function run_backend(source, state, cfg, out_json, out_tsv, analysis_id)
     table.insert(args, cfg.refine_boundaries and "--refine-boundaries" or "--no-refine-boundaries")
     table.insert(args, cfg.cache_enabled and "--cache" or "--no-cache")
 
+    return args
+end
+
+local function run_backend(source, state, cfg, out_json, out_tsv, analysis_id)
+    local args = build_voice_args(source, state, cfg, out_json, out_tsv, analysis_id)
     notify(source.kind == "manifest" and "Finding voice across cut timeline…" or "Finding voice…")
     log("Running backend source_mode=" .. tostring(source.mode or source.kind))
     if not run_logged(args) then
@@ -1060,17 +1105,52 @@ local function add_result_markers(timeline, fps, segments, cfg)
     return count
 end
 
+local function timeline_reference(timeline, fps)
+    local state = load_state_optional()
+    if state and state.timeline_id == timeline_id(timeline) and
+        math.abs((tonumber(state.fps) or 0) - fps) <= 0.01 then return state end
+end
+
+local function publish_voice(timeline, fps, source, cfg, layout, analysis_id, out_json, out_tsv)
+    local segments = parse_tsv(out_tsv)
+
+    delete_markers(timeline, "pauses")
+    os.remove(LATEST_PAUSES_PATH)
+    os.remove(LATEST_PAUSES_JSON_PATH)
+    os.remove(PAUSE_STATE_PATH)
+    os.remove(ANALYSIS_STATE_PATH)
+    local count = add_result_markers(timeline, fps, segments, cfg)
+    copy_file(out_json, LATEST_RESULT_PATH)
+    if source.kind == "manifest" then
+        copy_file(source.path, LATEST_MANIFEST_PATH)
+    else
+        os.remove(LATEST_MANIFEST_PATH)
+    end
+    local span = nil
+    pcall(function() span = tonumber(timeline:GetEndFrame()) - tonumber(timeline:GetStartFrame()) end)
+    write_all(ANALYSIS_STATE_PATH, table.concat({
+        "timeline_id=" .. timeline_id(timeline),
+        "fps=" .. tostring(fps),
+        "timeline_span_frames=" .. tostring(span or -1),
+        "analysis_id=" .. analysis_id,
+        "profile=" .. active_profile_name(),
+        "layout=" .. layout,
+        "vad_pad_ms=" .. tostring(math.floor(cfg.vad_pad_ms)),
+        "vad_min_silence_ms=" .. tostring(math.floor(cfg.vad_min_silence_ms)),
+        "source_kind=" .. tostring(source.kind or "audio"),
+        "source_mode=" .. tostring(source.mode or "unknown"),
+        "input_offset=" .. tostring(source.input_offset or 0),
+        "input_duration=" .. tostring(source.input_duration or 0),
+    }, "\n") .. "\n")
+    return count, #segments
+end
+
 function M.find_streamer()
     local _, project, timeline = get_context()
     local cfg = load_config()
-    local state = load_state_optional()
     local fps = get_fps(timeline)
+    local state = timeline_reference(timeline, fps)
     local profile_refs = active_profile_reference_count()
-
-    if state and (state.timeline_id ~= timeline_id(timeline) or
-        math.abs((tonumber(state.fps) or 0) - fps) > 0.01) then
-        state = nil
-    end
     if not state and profile_refs == 0 then
         fail("Set a temporary reference on this timeline or add a voice sample to the active profile")
     end
@@ -1087,36 +1167,8 @@ function M.find_streamer()
         local out_tsv = run_dir .. "/result.tsv"
         run_backend(source, backend_state, cfg, out_json, out_tsv, analysis_id)
         if layout ~= timeline_layout(timeline, {"audio"}) then fail("Timeline audio changed during Find") end
-        local segments = parse_tsv(out_tsv)
-
-        delete_markers(timeline, "pauses")
-        os.remove(LATEST_PAUSES_PATH)
-        os.remove(LATEST_PAUSES_JSON_PATH)
-        os.remove(PAUSE_STATE_PATH)
-        os.remove(ANALYSIS_STATE_PATH)
-        local count = add_result_markers(timeline, fps, segments, cfg)
-        copy_file(out_json, LATEST_RESULT_PATH)
-        if source.kind == "manifest" then
-            copy_file(source.path, LATEST_MANIFEST_PATH)
-        else
-            os.remove(LATEST_MANIFEST_PATH)
-        end
-        local span = nil
-        pcall(function() span = tonumber(timeline:GetEndFrame()) - tonumber(timeline:GetStartFrame()) end)
-        write_all(ANALYSIS_STATE_PATH, table.concat({
-            "timeline_id=" .. timeline_id(timeline),
-            "fps=" .. tostring(fps),
-            "timeline_span_frames=" .. tostring(span or -1),
-            "analysis_id=" .. analysis_id,
-            "layout=" .. layout,
-            "vad_pad_ms=" .. tostring(math.floor(cfg.vad_pad_ms)),
-            "vad_min_silence_ms=" .. tostring(math.floor(cfg.vad_min_silence_ms)),
-            "source_kind=" .. tostring(source.kind or "audio"),
-            "source_mode=" .. tostring(source.mode or "unknown"),
-            "input_offset=" .. tostring(source.input_offset or 0),
-            "input_duration=" .. tostring(source.input_duration or 0),
-        }, "\n") .. "\n")
-        notify(string.format("Streamer regions marked: %d of %d (%s)", count, #segments, tostring(source.mode or source.kind)))
+        local count, total = publish_voice(timeline, fps, source, cfg, layout, analysis_id, out_json, out_tsv)
+        notify(string.format("Streamer regions marked: %d of %d (%s)", count, total, tostring(source.mode or source.kind)))
     end)
     remove_tree(run_dir)
     if not ok then error(err) end
@@ -1129,59 +1181,41 @@ function M.clear_markers()
     notify("Removed " .. tostring(count) .. " ClipTimbre markers")
 end
 
-function M.next_streamer()
+local function jump_to_frame(timeline, frame, fps)
+    local tc = relative_frame_to_timecode(timeline, frame, fps)
+    if not timeline:SetCurrentTimecode(tc) then fail("Could not move playhead to " .. tc) end
+    return tc
+end
+
+local function navigate_marker(kind, direction)
     local _, _, timeline = get_context()
     local fps = get_fps(timeline)
     local current = current_relative_frame(timeline, fps)
-    local markers = timeline:GetMarkers() or {}
-    local ours = {}
-    for frame, data in pairs(markers) do
-        local name = marker_field(data, "name")
-        local custom = marker_field(data, "customData")
-        if custom == MARKER_CUSTOM or name:sub(1, #MARKER_PREFIX + 9) == MARKER_PREFIX .. " STREAMER" then
-            table.insert(ours, math.floor(tonumber(frame) + 0.5))
-        end
+    local frames = {}
+    for frame, data in pairs(timeline:GetMarkers() or {}) do
+        if review_kind(data) == kind then frames[#frames + 1] = math.floor(tonumber(frame) + 0.5) end
     end
-    if #ours == 0 then fail("No ClipTimbre markers on current timeline") end
-    table.sort(ours)
-    local target = ours[1]
-    for _, frame in ipairs(ours) do
-        if frame > current then target = frame; break end
+    if #frames == 0 then fail("No " .. kind .. " on current timeline") end
+    table.sort(frames)
+    local first = direction == 1 and 1 or #frames
+    local last = direction == 1 and #frames or 1
+    local target = frames[first]
+    local tolerance = kind == "pauses" and direction == -1 and 1 or 0
+    for i = first, last, direction do
+        if (frames[i] - current) * direction > tolerance then target = frames[i]; break end
     end
-    local tc = relative_frame_to_timecode(timeline, target, fps)
-    if not timeline:SetCurrentTimecode(tc) then fail("Could not move playhead to " .. tc) end
-    notify("Next streamer region: " .. tc)
+    return jump_to_frame(timeline, target, fps), target
 end
 
-function M.previous_streamer()
-    local _, _, timeline = get_context()
-    local fps = get_fps(timeline)
-    local current = current_relative_frame(timeline, fps)
-    local markers = timeline:GetMarkers() or {}
-    local ours = {}
-    for frame, data in pairs(markers) do
-        local name = marker_field(data, "name")
-        local custom = marker_field(data, "customData")
-        if custom == MARKER_CUSTOM or name:sub(1, #MARKER_PREFIX + 9) == MARKER_PREFIX .. " STREAMER" then
-            table.insert(ours, math.floor(tonumber(frame) + 0.5))
-        end
-    end
-    if #ours == 0 then fail("No ClipTimbre markers on current timeline") end
-    table.sort(ours)
-    local target = ours[#ours]
-    for i = #ours, 1, -1 do
-        if ours[i] < current then target = ours[i]; break end
-    end
-    local tc = relative_frame_to_timecode(timeline, target, fps)
-    if not timeline:SetCurrentTimecode(tc) then fail("Could not move playhead to " .. tc) end
-    notify("Previous streamer region: " .. tc)
-end
+function M.next_streamer() return navigate_marker("matches", 1) end
+function M.previous_streamer() return navigate_marker("matches", -1) end
+function M.next_pause() return navigate_marker("pauses", 1) end
+function M.previous_pause() return navigate_marker("pauses", -1) end
 
-
-local function run_pause_backend(source, cfg, out_tsv, out_json, analysis_id, plan_id)
+local function build_pause_args(source, cfg, out_tsv, out_json, analysis_id, plan_id, result_path)
     if not file_exists(VENV_PYTHON) then fail("Python environment not found. Re-run the ClipTimbre installer") end
     if not file_exists(PAUSE_BACKEND_PATH) then fail("Pause backend not found. Re-run the ClipTimbre installer") end
-    if not file_exists(LATEST_RESULT_PATH) then fail("No streamer analysis found. Run 'Find ClipTimbre' first.") end
+    if not result_path and not file_exists(LATEST_RESULT_PATH) then fail("No streamer analysis found. Run 'Find ClipTimbre' first.") end
 
     local args = { VENV_PYTHON, PAUSE_BACKEND_PATH }
     if source then
@@ -1202,7 +1236,7 @@ local function run_pause_backend(source, cfg, out_tsv, out_json, analysis_id, pl
         table.insert(args, analysis_id)
     end
     local rest = {
-        "--result", LATEST_RESULT_PATH,
+        "--result", result_path or LATEST_RESULT_PATH,
         "--plan-id", plan_id,
         "--min-pause", tostring(cfg.pause_trim_min_seconds),
         "--target-pause", tostring(cfg.pause_trim_target_seconds),
@@ -1216,6 +1250,11 @@ local function run_pause_backend(source, cfg, out_tsv, out_json, analysis_id, pl
         "--output-json", out_json,
     }
     for _, a in ipairs(rest) do table.insert(args, a) end
+    return args
+end
+
+local function run_pause_backend(source, cfg, out_tsv, out_json, analysis_id, plan_id)
+    local args = build_pause_args(source, cfg, out_tsv, out_json, analysis_id, plan_id)
     notify("Finding pauses inside streamer regions…")
     log("Running pause backend source_mode=" .. (source and tostring(source.mode or source.kind) or "cached_render"))
     if not run_logged(args) then
@@ -1325,10 +1364,7 @@ local function add_pause_markers(timeline, fps, pauses, plan_id)
     return count
 end
 
-function M.mark_streamer_pauses()
-    local _, project, timeline = get_context()
-    local cfg = load_config()
-    local fps = get_fps(timeline)
+local function previous_voice(timeline, fps)
     if not file_exists(LATEST_RESULT_PATH) then
         fail("No latest streamer result. Run 'Find ClipTimbre' first.")
     end
@@ -1343,6 +1379,17 @@ function M.mark_streamer_pauses()
         fail("Timeline audio changed after Find. Run Find voice again")
     end
 
+    if analysis_state.profile and analysis_state.profile ~= active_profile_name() then
+        fail("Voice profile changed. Run Find voice again.")
+    end
+    return analysis_state
+end
+
+function M.mark_streamer_pauses()
+    local _, project, timeline = get_context()
+    local cfg = load_config()
+    local fps = get_fps(timeline)
+    local analysis_state = previous_voice(timeline, fps)
     local layout = timeline_layout(timeline, {"audio", "video", "subtitle"})
     mkdir_p(APP_DIR .. "/tmp")
     local run_dir = APP_DIR .. "/tmp/pause_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000,9999))
@@ -1382,8 +1429,12 @@ function M.clear_pause_markers()
     notify("Removed " .. tostring(count) .. " ClipTimbre pause markers")
 end
 
-local function write_video_pause_manifest(timeline, fps, track, path)
+local function write_video_pause_manifest(timeline, fps, track, path, issues, preview)
     if optional_call(function() return timeline:GetIsTrackEnabled("video", track) end) == false then
+        if issues then
+            issues[#issues+1] = {start=0, kind="V" .. track, detail="Track disabled"}
+            return 0, 0
+        end
         fail("Enable the selected video track before scanning")
     end
     local offset = timeline:GetStartFrame()
@@ -1408,17 +1459,30 @@ local function write_video_pause_manifest(timeline, fps, track, path)
             local aligned = source_fps and first and last and left and
                 first >= 0 and math.abs((last - first) / source_fps - duration) <= 2 / math.min(source_fps, fps) and
                 math.abs(first / source_fps - left / fps) <= 2 / math.min(source_fps, fps)
-            if not retimed and aligned and type(file) == "string" and file_exists(file) and duration > 1.8 then
+            local problem
+            if type(file) ~= "string" or file == "" then problem = "No file source"
+            elseif not file_exists(file) then problem = "Media offline"
+            elseif retimed then problem = "Speed changed"
+            elseif not aligned then problem = "Unmapped source frames"
+            elseif duration <= (preview and 0 or 1.8) then problem = "Too short for a video pause" end
+            if not problem then
                 clips[#clips + 1] = string.format(
                     '{"path":"%s","timeline_start":%.9f,"source_offset":%.9f,"duration":%.9f}',
                     json_escape(file), (item:GetStart() - offset) / fps, first / source_fps, duration
                 )
             else
                 skipped = skipped + 1
+                if issues then
+                    issues[#issues+1] = {start=(item:GetStart()-offset)/fps, kind="V" .. track,
+                        detail=problem .. "  ·  " .. tostring(item:GetName())}
+                end
             end
         end
     end
-    if #clips == 0 then fail("No supported video clips to scan on V" .. track) end
+    if #clips == 0 then
+        if issues then return 0, skipped end
+        fail("No supported video clips to scan on V" .. track)
+    end
     write_all(path, '{"clips":[' .. table.concat(clips, ",") .. "]}\n")
     return #clips, skipped
 end
@@ -1451,31 +1515,68 @@ local function write_video_pause_markers(timeline, fps, output)
     return count, collisions
 end
 
-function M.mark_video_pauses(track, crop)
+local function video_track_context(track)
     local _, _, timeline = get_context()
     local fps = get_fps(timeline)
     track = tonumber(track) or 1
     if track % 1 ~= 0 or track < 1 or track > timeline:GetTrackCount("video") then
         fail("Select an existing video track")
     end
+    if not file_exists(VIDEO_PAUSE_BACKEND_PATH) or not file_exists(VENV_PYTHON) then
+        fail("Video scan backend missing. Re-run the ClipTimbre installer")
+    end
+    return timeline, fps, track
+end
+
+local function video_work_dir()
+    mkdir_p(APP_DIR .. "/tmp")
+    local run_dir = APP_DIR .. "/tmp/video_hold_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
+    mkdir_p(run_dir)
+    return run_dir
+end
+
+-- Keep only the thumbnail alive while the editor is open.
+function M.video_preview(track)
+    local timeline, fps, index = video_track_context(track)
+    local run_dir = video_work_dir()
+    local ok, result = pcall(function()
+        local manifest = run_dir .. "/video.json"
+        local path = run_dir .. "/preview.png"
+        local mapped, skipped = write_video_pause_manifest(timeline, fps, index, manifest)
+        local at = current_relative_frame(timeline, fps) / fps
+        local success = run_logged({VENV_PYTHON, VIDEO_PAUSE_BACKEND_PATH, "--manifest", manifest,
+            "--preview-at", string.format("%.9f", at), "--output", path})
+        local info = read_all(run_dir .. "/preview.txt") or ""
+        local w, h, origin = info:match("^(%d+) (%d+) (%a+)$")
+        if not success or not w or not file_exists(path) then
+            error("Cannot preview this clip. Move the playhead to another clip on V" .. index)
+        end
+        os.remove(manifest)
+        os.remove(run_dir .. "/preview.txt")
+        return {path = path, width = tonumber(w), height = tonumber(h), playhead = origin == "playhead",
+                mapped = mapped, total = mapped + skipped,
+                cleanup = function() remove_tree(run_dir) end}
+    end)
+    if not ok then remove_tree(run_dir); error(result, 0) end
+    return result
+end
+
+function M.mark_video_pauses(track, crop, ignore_corners)
+    local timeline, fps, index = video_track_context(track)
     crop = tostring(crop or "0,0,100,100"):gsub("%s+", "")
     local x, y, width, height = crop:match("^(%d+),(%d+),(%d+),(%d+)$")
     if not height or tonumber(width) < 10 or tonumber(height) < 10 or
         tonumber(x) + tonumber(width) > 100 or tonumber(y) + tonumber(height) > 100 then
         fail("Use x,y,width,height percentages for a crop inside the frame")
     end
-    if not file_exists(VIDEO_PAUSE_BACKEND_PATH) or not file_exists(VENV_PYTHON) then
-        fail("Video scan backend missing. Re-run the ClipTimbre installer")
-    end
     local layout = timeline_layout(timeline, {"video"})
-    mkdir_p(APP_DIR .. "/tmp")
-    local run_dir = APP_DIR .. "/tmp/video_hold_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
-    mkdir_p(run_dir)
+    local run_dir = video_work_dir()
     local ok, err = pcall(function()
         local manifest = run_dir .. "/video.json"
         local out = run_dir .. "/holds.tsv"
-        local mapped, skipped = write_video_pause_manifest(timeline, fps, track, manifest)
+        local mapped, skipped = write_video_pause_manifest(timeline, fps, index, manifest)
         local args = {VENV_PYTHON, VIDEO_PAUSE_BACKEND_PATH, "--manifest", manifest, "--crop", crop, "--output", out}
+        if ignore_corners then table.insert(args, "--ignore-corners") end
         if not run_logged(args) then fail("Video scan failed. See " .. LOG_PATH) end
         if layout ~= timeline_layout(timeline, {"video"}) then fail("The video timeline changed during the scan") end
         local output = read_all(out) or ""
@@ -1493,46 +1594,6 @@ function M.clear_video_pauses()
     local _, _, timeline = get_context()
     local count = delete_markers(timeline, "video_holds")
     notify("Removed " .. tostring(count) .. " video hold markers")
-end
-
-local function pause_marker_frames(timeline)
-    local frames = {}
-    local markers = timeline:GetMarkers() or {}
-    for frame, data in pairs(markers) do
-        local name = marker_field(data, "name")
-        local custom = marker_field(data, "customData")
-        if custom == PAUSE_CUSTOM or custom == PAUSE_REVIEW_CUSTOM or name:find(MARKER_PREFIX .. " PAUSE", 1, true) == 1 or name:find(MARKER_PREFIX .. " LONG PAUSE", 1, true) == 1 then
-            table.insert(frames, math.floor(tonumber(frame) + 0.5))
-        end
-    end
-    table.sort(frames)
-    return frames
-end
-
-function M.next_pause()
-    local _, _, timeline = get_context()
-    local fps = get_fps(timeline)
-    local current = current_relative_frame(timeline, fps)
-    local frames = pause_marker_frames(timeline)
-    if #frames == 0 then fail("No ClipTimbre pause markers on current timeline") end
-    local target = frames[1]
-    for _, frame in ipairs(frames) do if frame > current then target = frame; break end end
-    local tc = relative_frame_to_timecode(timeline, target, fps)
-    if not timeline:SetCurrentTimecode(tc) then fail("Could not move playhead to " .. tc) end
-    notify("Next streamer pause: " .. tc)
-end
-
-function M.previous_pause()
-    local _, _, timeline = get_context()
-    local fps = get_fps(timeline)
-    local current = current_relative_frame(timeline, fps)
-    local frames = pause_marker_frames(timeline)
-    if #frames == 0 then fail("No ClipTimbre pause markers on current timeline") end
-    local target = frames[#frames]
-    for i = #frames, 1, -1 do if frames[i] < current - 1 then target = frames[i]; break end end
-    local tc = relative_frame_to_timecode(timeline, target, fps)
-    if not timeline:SetCurrentTimecode(tc) then fail("Could not move playhead to " .. tc) end
-    notify("Previous streamer pause: " .. tc)
 end
 
 local function run_ad_safety_backend(source, cfg, out_tsv, out_json)
@@ -1628,6 +1689,7 @@ local function write_youtube_state(project, timeline, fps, events)
         "timeline_id=" .. (unique_id(timeline) or ""),
         "fps=" .. tostring(fps),
         "timeline_span_frames=" .. tostring(span or -1),
+        "audio_layout=" .. timeline_layout(timeline, {"audio"}),
         "event_count=" .. tostring(#(events or {})),
         "high_count=" .. tostring(high_count),
         "review_count=" .. tostring(review_count),
@@ -3114,17 +3176,13 @@ local function current_streamer_marker(timeline, fps)
     local markers = timeline:GetMarkers() or {}
     local best = nil
     for frame, data in pairs(markers) do
-        local name = marker_field(data, "name")
-        local custom = marker_field(data, "customData")
-        if custom == MARKER_CUSTOM or name:sub(1, #MARKER_PREFIX + 9) == MARKER_PREFIX .. " STREAMER" then
+        if review_kind(data) == "matches" then
             local startf = math.floor(tonumber(frame) + 0.5)
             local duration = tonumber(marker_field(data, "duration")) or tonumber(data.duration) or 1
             local endf = startf + math.max(1, math.floor(duration + 0.5))
             if current >= startf and current < endf then
-                local note = marker_field(data, "note")
-                local score = tonumber(note:match("cosine similarity:%s*([%d%.%-]+)")) or
-                    tonumber(name:match("([%d%.%-]+)%s*$"))
-                if score then best = {score=score, frame=startf, name=name}; break end
+                local score = match_score(data)
+                if score then best = {score=score, frame=startf}; break end
             end
         end
     end
@@ -3137,8 +3195,10 @@ local function submit_feedback(label)
     local marker = current_streamer_marker(timeline, fps)
     if not marker then fail("Put the playhead inside a [SV] STREAMER marker first") end
     local profile = active_profile_name()
+    local state = previous_voice(timeline, fps)
+    if not state.profile then fail("Run Find voice with this profile before giving feedback") end
     local out = run_profile_command(
-        "feedback", "--profile=" .. profile,
+        "feedback", "--event", state.analysis_id .. "_" .. marker.frame, "--profile=" .. profile,
         "--score", tostring(marker.score),
         "--label", label
     )
@@ -3273,6 +3333,50 @@ local function human_duration(seconds)
     return string.format("%d:%02d", m, s)
 end
 
+-- Read live timeline markers, including any edits made after analysis.
+-- Convert timecodes locally to avoid a Resolve API call for every row.
+local function review_rows(timeline, fps)
+    local rows = {matches = {}, pauses = {}}
+    if not timeline then return rows end
+    local start = timeline:GetStartTimecode()
+    local offset = timecode_to_frames(start, fps)
+    local drop = start:find(";", 1, true) ~= nil
+    for key, data in pairs(timeline:GetMarkers() or {}) do
+        local kind = review_kind(data)
+        if kind and tonumber(key) then
+            local frame = math.floor(tonumber(key) + 0.5)
+            local length = math.max(1, math.floor((tonumber(data.duration) or 1) + 0.5))
+            local row = {
+                frame = frame, length = length, duration = length / fps,
+                timecode = frames_to_timecode(offset + frame, fps, drop),
+            }
+            if kind == "matches" then
+                row.finish = frames_to_timecode(offset + frame + length, fps, drop)
+                row.score = match_score(data)
+                row.color = data.color
+            else
+                local note = marker_field(data, "note")
+                row.automatic = data.customData == PAUSE_CUSTOM
+                row.cut = tonumber(note:match("proposed cut: ([%d%.]+)s"))
+                row.reason = note:match("review: ([^\r\n]+)")
+            end
+            table.insert(rows[kind], row)
+        end
+    end
+    for _, list in pairs(rows) do table.sort(list, function(a, b) return a.frame < b.frame end) end
+    return rows
+end
+
+function M.jump_to_review_marker(context_key, kind, frame)
+    local _, project, timeline = get_context()
+    if ui_context_key(project, timeline) ~= context_key then fail("Timeline changed. Refresh the list.") end
+    local markers = timeline:GetMarkers() or {}
+    if review_kind(markers[frame] or markers[tostring(frame)]) ~= kind then
+        fail("Marker changed. Refresh the list.")
+    end
+    return jump_to_frame(timeline, frame, get_fps(timeline))
+end
+
 function M.get_ui_snapshot()
     local project, timeline = current_project_timeline()
     local fps = timeline and get_fps(timeline) or 0
@@ -3300,6 +3404,8 @@ function M.get_ui_snapshot()
         duration_text = human_duration(duration_seconds),
         profile = active_profile_name(),
         reference_count = active_profile_reference_count(),
+        has_reference = timeline and timeline_reference(timeline, fps) ~= nil,
+        review = review_rows(timeline, fps),
         youtube_valid = yt_problem == nil,
         youtube_problem = yt_problem or "",
         youtube_high = high,
@@ -3535,6 +3641,7 @@ function M.start_youtube_safety_scan()
         project = project,
         timeline = timeline,
         timeline_id = timeline_id(timeline),
+        layout = timeline_layout(timeline, {"audio"}),
         context_key = ui_context_key(project, timeline),
         fps = fps,
         run_dir = run_dir,
@@ -3631,7 +3738,7 @@ function M.poll_youtube_safety_scan(job)
     end
 
     local ok, err = pcall(function()
-        if ui_context_key(job.project, job.timeline) ~= job.context_key then
+        if M.get_ui_context_key() ~= job.context_key or job.layout ~= timeline_layout(job.timeline, {"audio"}) then
             fail("Timeline changed during scan. Run the scan again.")
         end
         local events = parse_ad_safety_tsv(job.out_tsv)
@@ -3664,5 +3771,447 @@ function M.poll_youtube_safety_scan(job)
     finish_background_job(job)
     return result
 end
+
+-- Batch checks share a timeline snapshot and one audio source. Only Resolve's
+-- main dispatcher publishes results, after all requested workers succeed.
+local function profile_file(filename)
+    local name = checked_profile_name(active_profile_name())
+    if name == "." or name == ".." then error("Invalid profile") end
+    return APP_DIR .. "/profiles/" .. name .. "/" .. filename
+end
+
+function M.save_preset(value)
+    local path = profile_file("scan_preset.txt")
+    mkdir_p(path:match("(.+)/"))
+    local cfg, lines = load_config(), {"options=" .. value}
+    for _, key in ipairs({"threshold", "ad_safety_language", "ad_safety_model", "ad_safety_engine",
+            "ad_safety_chunk_seconds", "pause_trim_min_seconds", "pause_trim_target_seconds"}) do
+        lines[#lines+1] = key .. "=" .. tostring(cfg[key])
+    end
+    write_all(path, table.concat(lines, "\n") .. "\n")
+end
+
+function M.load_preset(apply)
+    local preset = read_kv_file(profile_file("scan_preset.txt"))
+    if preset and apply then
+        local patch = {}
+        for _, key in ipairs({"threshold", "ad_safety_language", "ad_safety_model", "ad_safety_engine",
+                "ad_safety_chunk_seconds", "pause_trim_min_seconds", "pause_trim_target_seconds"}) do
+            patch[key] = preset[key]
+        end
+        local meta = read_all(profile_file("profile.json")) or ""
+        if meta:find('"feedback"%s*:%s*%[%s*{') then patch.threshold = nil end
+        M.save_config(patch)
+    end
+    return preset and preset.options
+end
+
+function M.rate_moment(kind, vote)
+    if not ({["Shout?"]=true, ["Laughter?"]=true, Replay=true})[kind] then error("Select a reaction or replay") end
+    if vote ~= "keep" and vote ~= "skip" then error("Invalid vote") end
+    local path = profile_file("moment_votes.tsv")
+    mkdir_p(path:match("(.+)/"))
+    local file = assert(io.open(path, "ab"))
+    file:write(kind, "\t", vote, "\n")
+    file:close()
+end
+
+local function moment_rows(text)
+    local rows = {}
+    for line in text:gmatch("[^\r\n]+") do
+        local a,b,kind,score,detail = line:match("^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t(.*)$")
+        if tonumber(a) and tonumber(b) then
+            rows[#rows+1] = {start=tonumber(a), finish=tonumber(b), kind=kind, score=tonumber(score), detail=detail}
+        end
+    end
+    return rows
+end
+
+function M.lookup(query)
+    local _, project, timeline = get_context()
+    local _, state = youtube_state_problem(project, timeline, get_fps(timeline))
+    if not state then error("Run Transcript & safety for this timeline first.") end
+    if state.audio_layout and state.audio_layout ~= timeline_layout(timeline, {"audio"}) then
+        error("Audio changed. Run Transcript & safety again.")
+    end
+    if not query:match("%S") then error("Enter a phrase") end
+    local out = run_capture({VENV_PYTHON, APP_DIR .. "/backend/moments.py", "--search", LATEST_AD_SAFETY_JSON_PATH,
+                             "--query=" .. query}, true)
+    if not out then error("Transcript lookup failed") end
+    return moment_rows(out)
+end
+
+function M.jump_seconds(key, seconds)
+    if M.get_ui_context_key() ~= key then error("Timeline changed") end
+    local _, _, timeline = get_context()
+    local fps = get_fps(timeline)
+    return jump_to_frame(timeline, math.floor(seconds*fps+.5), fps)
+end
+
+function M.check_sources(track)
+    local timeline, fps, index = video_track_context(track)
+    local dir = video_work_dir()
+    local ok, rows, summary = pcall(function()
+        local issues = {}
+        local mapped, skipped = write_video_pause_manifest(timeline, fps, index, dir .. "/video.json", issues)
+        local audio = write_timeline_audio_manifest(timeline, fps, dir .. "/audio.json", issues)
+        return issues, string.format("V%d  ·  %d of %d clips supported     Audio  ·  %d mapped, %d skipped",
+            index, mapped, mapped+skipped, audio.clip_count, audio.unsupported)
+    end)
+    remove_tree(dir)
+    if not ok then error(rows, 0) end
+    return rows, summary
+end
+
+function M.video_rows()
+    local _, _, timeline = get_context()
+    local rows, fps = {}, get_fps(timeline)
+    for frame, marker in pairs(timeline:GetMarkers() or {}) do
+        if marker.customData == VIDEO_HOLD_CUSTOM and tonumber(marker.duration) and marker.duration > 1 then
+            rows[#rows+1] = {start=tonumber(frame)/fps, finish=(tonumber(frame)+marker.duration)/fps,
+                kind="Video pause", detail="Still frame followed by motion"}
+        end
+    end
+    table.sort(rows, function(a,b) return a.start < b.start end)
+    return rows
+end
+
+function M.start_preview(key, track, a, b)
+    if M.get_ui_context_key() ~= key then error("Timeline changed") end
+    local _, _, timeline = get_context()
+    local fps, dir = get_fps(timeline), video_work_dir()
+    local job = {run_dir=dir, exit_path=dir .. "/exit", started_at=os.time()}
+    local ok, err = pcall(function()
+        local n = write_video_pause_manifest(timeline, fps, track, dir .. "/video.json", {}, true)
+        local audio = write_timeline_audio_manifest(timeline, fps, dir .. "/audio.json")
+        if n == 0 and audio.clip_count == 0 then error("No media available for preview") end
+        local started, problem = launch_background_args({VENV_PYTHON, APP_DIR .. "/backend/preview.py", dir,
+            tostring(a), tostring(b), tostring(timeline_span(timeline)/fps)}, job)
+        if not started then error(problem or "Could not start preview") end
+    end)
+    if not ok then finish_background_job(job); error(err, 0) end
+    return job
+end
+
+function M.poll_preview(job)
+    local code = background_exit_code(job)
+    if code == nil then return end
+    finish_background_job(job)
+    return code == 0
+end
+
+local function add_stage(plan, stage, args)
+    local values = {'"' .. stage .. '"'}
+    for i=3,#args do values[#values+1] = '"' .. json_escape(args[i]) .. '"' end
+    plan[#plan+1] = "[" .. table.concat(values,",") .. "]"
+end
+
+local function video_options(args, options)
+    table.insert(args, "--crop")
+    table.insert(args, options.crop)
+    if options.corners then table.insert(args, "--ignore-corners") end
+    for _,box in ipairs(options.exclusions) do
+        table.insert(args, "--exclude")
+        table.insert(args, box)
+    end
+    return args
+end
+
+local active_path = APP_DIR .. "/active_scan.txt"
+local function remember_checks(job)
+    local source, opt = job.source or {}, job.options
+    local fields = {
+        started=job.started_at, context=job.context_key, layout=job.layout, profile=job.profile,
+        mapped=job.mapped, skipped=job.skipped, track=opt.track, crop=opt.crop,
+        boxes=table.concat(opt.exclusions or {}, ";"), kind=source.kind, mode=source.mode,
+        offset=source.input_offset, duration=source.input_duration,
+    }
+    for _,key in ipairs({"voice","speech","safety","video","replays","reactions","highlights","corners"}) do
+        fields[key] = opt[key] and "1" or "0"
+    end
+    for k,v in pairs(job.cfg) do fields["cfg_" .. k] = tostring(v) end
+    local lines = {}
+    for k,v in pairs(fields) do
+        local encoded = tostring(v):gsub("[%%%z\r\n]", function(c) return string.format("%%%02X",c:byte()) end)
+        lines[#lines+1] = k .. "=" .. encoded
+    end
+    write_all(job.run_dir .. "/session.txt", table.concat(lines,"\n"))
+    write_all(active_path, job.id)
+end
+
+local function launch_checks(job)
+    local args = {VENV_PYTHON, APP_DIR .. "/backend/scan_queue.py", job.run_dir}
+    job.launched_at = os.time()
+    if windows then return launch_background_args(args, job) end
+    -- Wait for the new session to exist before Fusion can close its script host.
+    table.insert(args, "--detach")
+    return run_logged(args)
+end
+
+local function forget_checks(job)
+    if read_all(active_path) == job.id then os.remove(active_path) end
+    finish_background_job(job)
+end
+
+function M.restore_checks()
+    local id = read_all(active_path)
+    if not id or not id:match("^video_hold_%d+_%d+$") then return end
+    local dir = APP_DIR .. "/tmp/" .. id
+    local fields = read_kv_file(dir .. "/session.txt")
+    if not fields or not file_exists(dir .. "/plan.json") then return end
+    for k,v in pairs(fields) do
+        fields[k] = v:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex,16)) end)
+    end
+    local cfg = load_config()
+    for k,v in pairs(cfg) do
+        local value = fields["cfg_" .. k]
+        if value then
+            if type(v)=="boolean" then cfg[k] = value=="true"
+            elseif type(v)=="number" then cfg[k] = tonumber(value) or v
+            else cfg[k] = value end
+        end
+    end
+    local opt = {track=tonumber(fields.track) or 1, crop=fields.crop, exclusions={}}
+    for box in fields.boxes:gmatch("[^;]+") do table.insert(opt.exclusions, box) end
+    for _,k in ipairs({"voice","speech","safety","video","replays","reactions","highlights","corners"}) do
+        opt[k] = fields[k]=="1"
+    end
+    return {batch=true, id=id, run_dir=dir, exit_path=dir .. "/exit", options=opt, cfg=cfg,
+        started_at=tonumber(fields.started), context_key=fields.context, layout=fields.layout, profile=fields.profile,
+        mapped=tonumber(fields.mapped), skipped=tonumber(fields.skipped),
+        source={kind=fields.kind, mode=fields.mode, path=dir .. "/timeline_audio_manifest.json",
+            input_offset=tonumber(fields.offset), input_duration=tonumber(fields.duration)},
+        cancel_requested=file_exists(dir .. "/cancel"), pause_requested=file_exists(dir .. "/pause")}
+end
+
+function M.pause_checks(job)
+    if not job.paused and not job.cancel_requested and not (job.source and job.source.poll) then
+        write_all(job.run_dir .. "/pause", "1")
+        job.pause_requested = true
+    end
+end
+
+function M.resume_checks(job)
+    if not job.paused or job.cancel_requested then return end
+    if M.get_ui_context_key() ~= job.context_key or active_profile_name() ~= job.profile then
+        error("Return to the original timeline and voice profile first.")
+    end
+    if job.process then windows.close(job.process); job.process=nil end
+    os.remove(job.exit_path)
+    os.remove(job.run_dir .. "/pause")
+    os.remove(job.run_dir .. "/heartbeat")
+    local started, reason = launch_checks(job)
+    if not started then error(reason or "Could not resume scan") end
+    job.paused, job.pause_requested = false, false
+end
+
+function M.detach_checks(job)
+    if job.source and job.source.poll then return false end
+    if job.process then windows.close(job.process); job.process=nil end
+    return true
+end
+
+local function prepare_checks(job)
+    local timeline, fps, dir, cfg, opt = job.timeline, job.fps, job.run_dir, job.cfg, job.options
+    local plan = {}
+    local reference = timeline_reference(timeline, fps)
+    if opt.voice and not reference and active_profile_reference_count() == 0 then error("Add a voice sample first") end
+    local old
+    if opt.speech and not opt.voice then old = previous_voice(timeline, fps) end
+    if opt.video or opt.replays then
+        video_track_context(opt.track)
+        job.mapped, job.skipped = write_video_pause_manifest(timeline, fps, opt.track, dir .. "/video.json")
+    end
+    local reuse = old and old.source_mode == "render" and tonumber(old.vad_pad_ms) == math.floor(cfg.vad_pad_ms)
+        and tonumber(old.vad_min_silence_ms) == math.floor(cfg.vad_min_silence_ms)
+    if opt.voice or (opt.speech and not reuse) or opt.safety or opt.reactions or opt.highlights then
+        job.source = job.source or prepare_timeline_audio_source(job.project, timeline, fps, dir, cfg, true)
+        if job.source.poll then return end
+    end
+    local source = job.source
+    if opt.voice then
+        add_stage(plan, "voice", build_voice_args(source, reference or {reference_seconds=-1, reference_duration_seconds=1},
+            cfg, dir .. "/result.json", dir .. "/result.tsv", job.id))
+    end
+    if opt.speech then
+        local input = source
+        if reuse or (opt.voice and source.mode == "render") then input = nil end
+        add_stage(plan, "speech", build_pause_args(input, cfg, dir .. "/pauses.tsv", dir .. "/pauses.json",
+            opt.voice and job.id or old.analysis_id, job.id, opt.voice and dir .. "/result.json" or nil))
+    end
+    if opt.safety then
+        add_stage(plan, "safety", build_ad_safety_args(source, cfg, dir .. "/safety.tsv", dir .. "/safety.json", dir .. "/progress.json"))
+    end
+    if opt.video then
+        add_stage(plan, "video", video_options({VENV_PYTHON, VIDEO_PAUSE_BACKEND_PATH, "--manifest", dir .. "/video.json",
+            "--output", dir .. "/holds.tsv"}, opt))
+    end
+    if opt.replays or opt.reactions or opt.highlights then
+        local args = {VENV_PYTHON, APP_DIR .. "/backend/moments.py", "--duration", tostring(timeline_span(timeline)/fps),
+            "--output", dir .. "/moments.tsv", "--votes", profile_file("moment_votes.tsv")}
+        if opt.replays then
+            table.insert(args,"--video"); table.insert(args,dir .. "/video.json")
+            video_options(args, opt)
+        end
+        if opt.reactions or opt.highlights then
+            table.insert(args, source.kind == "manifest" and "--manifest" or "--audio")
+            table.insert(args, source.path)
+            table.insert(args, "--input-offset"); table.insert(args,tostring(source.input_offset or 0))
+            if source.input_duration then table.insert(args,"--input-duration"); table.insert(args,tostring(source.input_duration)) end
+        end
+        if opt.highlights then table.insert(args,"--highlights") end
+        add_stage(plan, "moments", args)
+    end
+    if #plan == 0 then error("Select at least one check") end
+    write_all(dir .. "/plan.json", "[" .. table.concat(plan, ",") .. "]")
+    remember_checks(job)
+    local started, reason = launch_checks(job)
+    if not started then error(reason or "Could not start checks") end
+end
+
+local function full_layout(timeline)
+    return timeline_layout(timeline, {"audio","video","subtitle"})
+end
+
+function M.start_checks(options)
+    if M.restore_checks() then error("A scan is already saved. Reopen ClipTimbre to continue it.") end
+    local _, project, timeline = get_context()
+    local dir = video_work_dir()
+    local job = {batch=true, options=options, timeline=timeline, project=project, fps=get_fps(timeline), cfg=load_config(),
+        context_key=ui_context_key(project,timeline), layout=full_layout(timeline), profile=active_profile_name(),
+        run_dir=dir, id=dir:match("[^/]+$"), exit_path=dir .. "/exit", started_at=os.time()}
+    local ok, err = pcall(prepare_checks, job)
+    if not ok then forget_checks(job); error(err,0) end
+    return job
+end
+
+function M.cancel_checks(job)
+    job.cancel_requested = true
+    if job.source and job.source.poll then
+        job.source.poll(true)
+        job.source.poll = nil
+        job.render_cancelled = true
+    else
+        write_all(job.run_dir .. "/cancel", "1")
+    end
+end
+
+local function publish_checks(job)
+    local dir, opt, fps, cfg = job.run_dir, job.options, job.fps, job.cfg
+    local project, timeline = current_project_timeline()
+    if ui_context_key(project,timeline) ~= job.context_key or full_layout(timeline) ~= job.layout
+            or active_profile_name() ~= job.profile then
+        error("Timeline or profile changed. Results were not applied. Run again.")
+    end
+    local summary = {}
+    local pauses = opt.speech and parse_pause_tsv(dir .. "/pauses.tsv", job.id)
+    local events = opt.safety and parse_ad_safety_tsv(dir .. "/safety.tsv")
+    local video = opt.video and assert(read_all(dir .. "/holds.tsv"))
+    local rows = {}
+    if opt.replays or opt.reactions or opt.highlights then
+        rows = moment_rows(assert(read_all(dir .. "/moments.tsv")))
+        summary[#summary+1] = #rows .. " moments"
+    end
+    if opt.voice then
+        local count = publish_voice(timeline, fps, job.source, cfg, timeline_layout(timeline, {"audio"}), job.id,
+            dir .. "/result.json", dir .. "/result.tsv")
+        summary[#summary+1] = count .. " voice"
+    end
+    if opt.speech then
+        copy_file(dir .. "/pauses.tsv", LATEST_PAUSES_PATH)
+        copy_file(dir .. "/pauses.json", LATEST_PAUSES_JSON_PATH)
+        local n = add_pause_markers(timeline, fps, pauses, job.id)
+        write_pause_state(timeline, fps, pauses, job.layout, job.id)
+        summary[#summary+1] = n .. " speech pauses"
+    end
+    if opt.video then
+        local n = write_video_pause_markers(timeline, fps, video)
+        summary[#summary+1] = n .. " video pauses"
+        local skipped = job.skipped + job.mapped - tonumber(video:match("^# scanned%s+(%d+)"))
+        if skipped > 0 then summary[#summary+1] = skipped .. " skipped" end
+    end
+    if opt.safety then
+        local n = add_ad_safety_markers(timeline, fps, events, cfg)
+        copy_file(dir .. "/safety.tsv", LATEST_AD_SAFETY_PATH)
+        copy_file(dir .. "/safety.json", LATEST_AD_SAFETY_JSON_PATH)
+        write_youtube_state(project,timeline,fps,events)
+        summary[#summary+1] = n .. " risks"
+    end
+    return {done=true, rows=rows, summary=table.concat(summary, "  ·  ")}
+end
+
+function M.poll_checks(job)
+    if job.render_cancelled then
+        forget_checks(job)
+        return {done=true, cancelled=true}
+    end
+    if job.source and job.source.poll then
+        local ok, err = pcall(function()
+            local path = job.source.poll(false)
+            if not path then return end
+            job.source.path, job.source.poll = path, nil
+            if M.get_ui_context_key() ~= job.context_key or full_layout(job.timeline) ~= job.layout then
+                error("Timeline changed during audio export. Run again.")
+            end
+            prepare_checks(job)
+        end)
+        if not ok then
+            forget_checks(job)
+            return {done=true, failed=true, error=tostring(err)}
+        end
+        return {detail="Preparing timeline audio", elapsed_seconds=os.time()-job.started_at}
+    end
+    local dir = job.run_dir
+    local stage, number, total = (read_all(dir .. "/stage") or ""):match("^(%a+) (%d+) (%d+)")
+    local code = background_exit_code(job)
+    local elapsed = os.time() - job.started_at
+    if not code then
+        local last = tonumber(read_all(dir .. "/heartbeat")) or job.launched_at or job.started_at
+        -- Allow the queue to refresh its heartbeat after the computer wakes.
+        if os.time() - last <= 45 then job.stale_since = nil
+        else job.stale_since = job.stale_since or os.time() end
+        job.paused = job.stale_since ~= nil and os.time() - job.stale_since >= 6
+    end
+    if (code or job.paused) and (job.cancel_requested or code == 2) then
+        forget_checks(job)
+        return {done=true, cancelled=true}
+    end
+    if code == 4 then
+        forget_checks(job)
+        return {done=true, failed=true, error="Source files changed. Run a new scan."}
+    end
+    local labels = {voice="Voice", speech="Speech pauses", safety="Transcript and risks",
+        video="Video pauses", moments="Replays and reactions"}
+    local detail = stage and (number .. "/" .. total .. "   " .. labels[stage]) or "Starting"
+    local percent, saved, duration
+    if stage == "safety" then
+        local progress = parse_progress_status(dir .. "/progress.json")
+        if progress.duration_seconds > 0 then
+            percent = 100*progress.progress_seconds/progress.duration_seconds
+            saved, duration = progress.progress_seconds, progress.duration_seconds
+            detail = detail .. string.format("  %.1f%%", percent)
+        end
+    end
+    if code ~= 0 then
+        if code then job.paused = true end
+        if job.paused then
+            detail = (code == 3 and "Paused  ·  " or "Interrupted  ·  ") .. detail
+        elseif job.pause_requested then detail = "Pausing…" end
+        return {detail=detail, elapsed_seconds=elapsed, paused=job.paused, percent=percent,
+            saved=saved, duration=duration}
+    end
+    local project, timeline = current_project_timeline()
+    if ui_context_key(project,timeline) ~= job.context_key or active_profile_name() ~= job.profile then
+        return {waiting=true, detail="Ready  ·  Return to the scanned timeline and profile", elapsed_seconds=elapsed}
+    end
+    if full_layout(timeline) ~= job.layout then
+        return {waiting=true, detail="Edit changed  ·  Restore the scanned edit or discard results", elapsed_seconds=elapsed}
+    end
+    job.fps = get_fps(timeline)
+    local ok, response = pcall(publish_checks, job)
+    forget_checks(job)
+    return ok and response or {done=true, failed=true, error=tostring(response)}
+end
+
 
 return M

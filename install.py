@@ -21,6 +21,8 @@ VERSION = (ROOT / "VERSION").read_text(encoding="ascii").strip()
 DATA = Path(os.environ.get("STREAMER_VOICE_DATA_DIR") or Path.home() / ".streamer_voice").resolve()
 SOURCE_LAUNCHER = ROOT / "resolve_lua" / "launcher" / "ClipTimbre.lua"
 LAUNCHER_HEADER = b"-- ClipTimbre "
+V3_STARTER_RULES_SHA256 = "0331a2ffd09ccb95605efdafb488f5d6b15b2f0408b07ee2bbfafa441b5b476f"
+V2_STARTER_RULES_SHA256 = "5642e109e90c301a9ded892ac108ce27772b7f5b10437790065ed1e2687735d4"
 OLD_STARTER_RULES_SHA256 = "226d4abd6017af7d5713580ae3428496085f1530e2848cab41c484cb75aa45f5"
 
 
@@ -162,7 +164,7 @@ def install(utility: Path, pytorch_index: str | None) -> None:
     # Replace the previous stock rules during an upgrade, preserving customized dictionaries.
     upgrade_rules = rules.is_file() and hashlib.sha256(
         rules.read_bytes().replace(b"\r\n", b"\n")
-    ).hexdigest() == OLD_STARTER_RULES_SHA256
+    ).hexdigest() in {OLD_STARTER_RULES_SHA256, V2_STARTER_RULES_SHA256, V3_STARTER_RULES_SHA256}
     if upgrade_rules:
         installed_files.append(rules)
     if installed_files:
