@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import mmap
+import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -16,6 +17,8 @@ import numpy as np
 from process_utils import NO_WINDOW
 
 SAMPLE_RATE = 16000
+MIX_BLOCK_SAMPLES = 1024 * 1024
+MIX_DISK_THRESHOLD = 128 * 1024**2
 
 
 def _log_default(_: str) -> None:
@@ -131,6 +134,32 @@ def _build_placements(payload: dict, start: float, duration: float | None) -> tu
     return placements, region_end - region_start
 
 
+def _mix_buffer(length: int) -> np.ndarray:
+    # Allow the OS to evict already processed audio during long scans.
+    # Leave space for the separate source range being decoded by FFmpeg.
+    size = length * np.dtype(np.float32).itemsize
+    if size >= MIX_DISK_THRESHOLD:
+        try:
+            if shutil.disk_usage(tempfile.gettempdir()).free > 2 * size + 1024**3:
+                with tempfile.TemporaryFile() as output:
+                    output.truncate(size)
+                    samples = mmap.mmap(output.fileno(), size, access=mmap.ACCESS_WRITE)
+                return np.frombuffer(samples, dtype=np.float32)
+        except OSError:
+            pass
+    return np.zeros(length, dtype=np.float32)
+
+
+def _mix_clip(target: np.ndarray, source: np.ndarray, gain: float) -> None:
+    if gain == 1.0:
+        target += source
+        return
+    # Bound the temporary product even when a clip spans several hours.
+    for start in range(0, target.size, MIX_BLOCK_SAMPLES):
+        end = start + MIX_BLOCK_SAMPLES
+        target[start:end] += source[start:end] * gain
+
+
 def load_manifest_mono_16k(
     manifest_path: Path,
     input_offset: float = 0.0,
@@ -142,7 +171,7 @@ def load_manifest_mono_16k(
     payload = read_manifest(manifest_path)
     placements, out_duration = _build_placements(payload, input_offset, input_duration)
     out_len = max(1, int(round(out_duration * SAMPLE_RATE)))
-    mixed = np.zeros(out_len, dtype=np.float32)
+    mixed = _mix_buffer(out_len)
 
     # Merge nearby source ranges from the same media file. A heavily cut stream can
     # have hundreds of timeline clips; decoding each one in a separate ffmpeg process
@@ -182,7 +211,8 @@ def load_manifest_mono_16k(
                 dst1 = min(mixed.size, dst0 + (src1 - src0))
                 if dst1 <= dst0:
                     continue
-                mixed[dst0:dst1] += decoded[src0 : src0 + (dst1 - dst0)] * float(item.get("gain", 1.0))
+                _mix_clip(mixed[dst0:dst1], decoded[src0 : src0 + (dst1 - dst0)], item["gain"])
+            del decoded
 
     peak = max(float(mixed.max()), -float(mixed.min()))
     if peak > 1.0:
