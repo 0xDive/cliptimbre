@@ -21,6 +21,7 @@ from timeline_audio import decode_mono_16k, load_manifest_mono_16k
 
 APP = Path(os.environ.get("STREAMER_VOICE_DATA_DIR") or Path.home() / ".streamer_voice")
 SAMPLE_RATE = 16000
+MLX_CACHE_LIMIT = 512 * 1024**2
 
 # Keep model caches together and make Hugging Face network failures finite instead
 # of looking like a permanently frozen Resolve script.
@@ -330,9 +331,31 @@ def transcribe_chunks(audio, args, status_path, engine, device, model, decode):
     return segments, language, probability
 
 
+def limit_mlx_cache(mx) -> None:
+    # This worker owns its MLX runtime. Limit only reusable buffers, leaving
+    # live model weights and the working set for word alignment untouched.
+    set_limit = getattr(mx, "set_cache_limit", None)
+    if set_limit is None:
+        set_limit = getattr(getattr(mx, "metal", None), "set_cache_limit", None)
+    if set_limit is None:
+        log("MLX cache limit unavailable in this runtime")
+        return
+    try:
+        previous = set_limit(MLX_CACHE_LIMIT)
+        limit = MLX_CACHE_LIMIT
+        if isinstance(previous, int) and 0 <= previous < limit:
+            set_limit(previous)
+            limit = previous
+        log(f"MLX free buffer cache limit: {limit / 1024**2:.0f} MiB")
+    except (RuntimeError, ValueError, TypeError) as exc:
+        log(f"could not configure MLX cache: {exc}")
+
+
 def transcribe_mlx(audio: np.ndarray, args, status_path: Path | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    import mlx.core as mx
     import mlx_whisper
 
+    limit_mlx_cache(mx)
     repo = mlx_model_repo(args.model)
     duration = audio.size / SAMPLE_RATE
     language_arg = None if not args.language or args.language.lower() == "auto" else args.language
@@ -342,6 +365,9 @@ def transcribe_mlx(audio: np.ndarray, args, status_path: Path | None) -> tuple[l
     write_status(status_path, "loading_model", engine="mlx", device="metal", model=repo, progress_seconds=0.0, duration_seconds=duration)
 
     def decode(chunk):
+        # Skip only digital silence across the entire window, including overlap.
+        if not np.any(chunk):
+            return {"segments": [], "language": language_arg}
         return mlx_whisper.transcribe(
             chunk, path_or_hf_repo=repo, language=language_arg, word_timestamps=True,
             condition_on_previous_text=False, fp16=True, verbose=None,
@@ -521,6 +547,7 @@ def run_worker(args) -> int:
     write_status(status_path, "runtime_selection", duration_seconds=duration, progress_seconds=0.0)
 
     segment_records, runtime = transcribe_audio(audio, args, status_path)
+    del audio
     lang_prob = runtime.get("language_probability")
     prob_text = "n/a" if lang_prob is None else f"{float(lang_prob):.3f}"
     log(
