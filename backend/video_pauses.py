@@ -82,15 +82,29 @@ def freeze_candidates(log: str, duration: float) -> list[tuple[float, float]]:
     # Exclude the transitions into and out of a hold: one cut is not playback.
     changes = [float(value) >= 0.65 for value in LUMA_DIFF.findall(log)]
     context = round(MOTION_CONTEXT * SAMPLE_FPS)
+    def blocks_motion(neighbor, gap):
+        # A quiet crop can trigger a brief freeze even when YDIF shows motion.
+        # Keep the gap requirement for touching stills, full holds, unfinished
+        # freezes and logs without frame measurements.
+        if gap >= MOTION_CONTEXT:
+            return False
+        left, right = neighbor
+        return gap <= 0 or not changes or right is None or right - left + 1e-6 >= MIN_HOLD
+
     holds = []
     for index, (start, end) in enumerate(freezes):
         if end is None or end - start + 1e-6 < MIN_HOLD:
             continue
-        before = freezes[index - 1][1] if index else 0.0
-        after = freezes[index + 1][0] if index + 1 < len(freezes) else duration
-        # A hold must have moving material before it and after it inside the same clip.
-        if before is None or start - before < MOTION_CONTEXT or after - end < MOTION_CONTEXT:
+        if start < MOTION_CONTEXT or duration - end < MOTION_CONTEXT:
             continue
+        if index:
+            previous = freezes[index - 1]
+            if previous[1] is None or blocks_motion(previous, start - previous[1]):
+                continue
+        if index + 1 < len(freezes):
+            following_freeze = freezes[index + 1]
+            if blocks_motion(following_freeze, following_freeze[0] - end):
+                continue
         if changes:
             first, last = round(start * SAMPLE_FPS), round(end * SAMPLE_FPS)
             preceding = changes[max(0, first - context):first]

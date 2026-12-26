@@ -183,6 +183,22 @@ class VideoPauseTests(unittest.TestCase):
         self.assertEqual(detect({10, 30, 31, 32}), [])
         self.assertEqual(detect({7, 8, 10, 30, 31, 32}), [(1, 3)])
 
+    def test_short_neighboring_freezes_require_independent_motion(self):
+        def detect(before, after, moving):
+            events = ((1.2, before), (2, 4), (after, 4.8))
+            log = "".join(f"lavfi.freezedetect.freeze_start: {a}\nlavfi.freezedetect.freeze_end: {b}\n"
+                          for a, b in events)
+            if moving is not None:
+                log += "\n".join(f"lavfi.signalstats.YDIF={2 if i in moving else 0}" for i in range(60))
+            return freeze_candidates(log, 6)
+
+        motion = {17, 18, 19, 41, 42, 43}
+        self.assertEqual(detect(1.9, 4.1, motion), [(2, 4)])
+        self.assertEqual(detect(1.9, 4.1, None), [])
+        self.assertEqual(detect(1.9, 4.1, {19, 20, 40, 41}), [])
+        self.assertEqual(detect(2, 4.1, motion), [])
+        self.assertEqual(detect(1.9, 4, motion), [])
+
     def test_corner_overlay_does_not_hide_a_hold_when_masked(self):
         try:
             import imageio_ffmpeg

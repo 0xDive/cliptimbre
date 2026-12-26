@@ -210,6 +210,12 @@ function M.open(target, argument)
     return result > 32
 end
 
+-- Resolve supplies UTF-8 media paths. Lua's io.open uses the ANSI code page.
+function M.file_exists(path)
+    local attrs = kernel.GetFileAttributesW(wide(windows_path(path)))
+    return attrs ~= INVALID_FILE_ATTRIBUTES and bit.band(attrs, FILE_ATTRIBUTE_DIRECTORY) == 0
+end
+
 function M.mkdir_p(path)
     path = windows_path(path):gsub("\\+$", "")
     local name = wide(path)

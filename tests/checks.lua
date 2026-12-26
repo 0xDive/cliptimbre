@@ -1,6 +1,7 @@
 -- Exercise the Resolve-side queue using in-memory files and no real timeline.
 local files = {["media.mp4"]="video", ["data/backend/video_pauses.py"]="ok", ["data/.venv/bin/python"]="ok"}
 local env = setmetatable({
+    package = {config="/"}, -- Simulate the shell launcher on every host.
     os = setmetatable({execute=function() return 0 end, remove=function(path) files[path]=nil end}, {__index=os}),
     print = function() end,
     io = {open=function(path,mode)
@@ -88,4 +89,23 @@ sv.save_preset("1111111|1|0|1:0,0,100,100:10,20,20,30")
 assert(sv.load_preset(false)=="1111111|1|0|1:0,0,100,100:10,20,20,30")
 files["data/active_profile.txt"]="Other"
 assert(sv.load_preset(false)==nil)
+
+-- A short clip can supply an editor frame even when it cannot contain a hold.
+function item:GetDuration() return 30 end
+function item:GetSourceEndFrame() return 30 end
+function timeline:GetStartTimecode() return "00:00:00:00" end
+timeline.GetCurrentTimecode = timeline.GetStartTimecode
+assert(sv.check_sources(1)[1].detail:find("Too short"))
+function env.os.execute(command)
+    if command:find("--preview-at", 1, true) then
+        local dir = assert(command:match("'([^']+)/preview.png'"))
+        assert(files[dir.."/video.json"]:find("media.mp4", 1, true))
+        files[dir.."/preview.png"] = "png"
+        files[dir.."/preview.txt"] = "720 405 playhead"
+    end
+    return 0
+end
+local frame = sv.video_preview(1)
+assert(frame.playhead and frame.width == 720 and frame.height == 405)
+frame.cleanup()
 print("Queue stages, profile presets, offline media, stale results and cancellation passed")

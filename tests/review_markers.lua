@@ -29,6 +29,7 @@ function resolve:GetProjectManager() return manager end
 
 -- Suppress notifications and file writes on expected errors.
 local env = setmetatable({
+    package = {config="/"}, -- Use the mocked shell instead of Win32.
     os = setmetatable({execute = function() end}, {__index = os}),
     io = {open = function() end, popen = function() end},
     print = function() end,
