@@ -20,7 +20,7 @@
 
 Установка сохраняет существующие настройки и голосовые профили. Удаление убирает пункт меню и сохраняет локальные данные и окружение Python. При новой установке на Windows и Linux по умолчанию используется CPU-версия PyTorch. Передайте `--pytorch-index URL` для установки совместимой сборки с поддержкой GPU. На Apple Silicon при новой установке добавляется MLX Whisper.
 
-На Linux используйте `zenity` для диалогов. Для Ripple Delete внутри клипов на Linux нужны X11 и `xdotool`, а на macOS — разрешение «Универсальный доступ». Панель проверена в Resolve Studio 21.0.4 на macOS. Windows и Linux ещё предстоит проверить в Resolve. [Возможности Studio](https://documents.blackmagicdesign.com/SupportNotes/DaVinci_Resolve_Studio_21_Features.pdf)
+На Linux используйте `zenity` для диалогов. Для Ripple Delete внутри клипов на Linux нужны X11 и `xdotool`, а на macOS — разрешение «Универсальный доступ». Панель проверена в Resolve Studio 21.0.4 на macOS. На Windows в Resolve Studio 21.1.1 проверили поиск видеопауз, выбор области и исключение зон. На Linux панель ещё предстоит проверить в Resolve. [Возможности Studio](https://documents.blackmagicdesign.com/SupportNotes/DaVinci_Resolve_Studio_21_Features.pdf)
 
 ## Использование
 

@@ -20,7 +20,7 @@ Start Resolve and open **Workspace → Scripts → ClipTimbre**. The first insta
 
 Installation preserves existing settings and voice profiles. Uninstall removes the menu item and keeps local data and the Python runtime. Fresh Windows and Linux installs use CPU PyTorch wheels by default. Pass `--pytorch-index URL` to install a compatible GPU build. Fresh Apple Silicon installs include MLX Whisper.
 
-On Linux, use `zenity` for dialogs. Ripple Delete inside clips requires X11 and `xdotool` on Linux, and Accessibility permission on macOS. The panel was tested in Resolve Studio 21.0.4 on macOS. Windows and Linux still need testing in Resolve. [Studio feature matrix](https://documents.blackmagicdesign.com/SupportNotes/DaVinci_Resolve_Studio_21_Features.pdf)
+On Linux, use `zenity` for dialogs. Ripple Delete inside clips requires X11 and `xdotool` on Linux, and Accessibility permission on macOS. The panel was tested in Resolve Studio 21.0.4 on macOS. On Windows, we tested video pause detection, area selection and exclusion zones in Resolve Studio 21.1.1. Linux still needs testing in Resolve. [Studio feature matrix](https://documents.blackmagicdesign.com/SupportNotes/DaVinci_Resolve_Studio_21_Features.pdf)
 
 ## Use
 

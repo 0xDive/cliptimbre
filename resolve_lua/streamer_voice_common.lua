@@ -239,6 +239,7 @@ local function fail(msg)
 end
 
 local function file_exists(path)
+    if windows then return windows.file_exists(path) end
     local f = io.open(path, "rb")
     if f then f:close(); return true end
     return false
@@ -1542,7 +1543,7 @@ function M.video_preview(track)
     local ok, result = pcall(function()
         local manifest = run_dir .. "/video.json"
         local path = run_dir .. "/preview.png"
-        local mapped, skipped = write_video_pause_manifest(timeline, fps, index, manifest)
+        local mapped, skipped = write_video_pause_manifest(timeline, fps, index, manifest, nil, true)
         local at = current_relative_frame(timeline, fps) / fps
         local success = run_logged({VENV_PYTHON, VIDEO_PAUSE_BACKEND_PATH, "--manifest", manifest,
             "--preview-at", string.format("%.9f", at), "--output", path})

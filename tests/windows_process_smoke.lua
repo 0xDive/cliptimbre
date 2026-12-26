@@ -86,6 +86,15 @@ function kernel.GetExitCodeProcess(handle, code)
 end
 
 local win = assert(loadfile("resolve_lua/windows_process.lua"))()
+local attrs
+function kernel.GetFileAttributesW(name)
+    assert(read_wide(name) == [[C:\media\Тест видео.mp4]])
+    return attrs
+end
+for _, value in ipairs({32, 16, 0xFFFFFFFF}) do
+    attrs = value
+    assert(win.file_exists("C:/media/Тест видео.mp4") == (value == 32))
+end
 local args = {[[C:/Program Files/Python/pythonw.exe]], "-c", [[a "b" %PATH% !x! &]], [[C:\a\]], ""}
 local log = "C:/logs/app.log"
 local process = assert(win.start(args, log, log, true))
