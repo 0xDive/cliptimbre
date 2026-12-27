@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 
+import scan_cache
+
 from process_utils import NO_WINDOW
 from profanity import load_rules, normalize_text, review_transcript
 from timeline_audio import decode_mono_16k, load_manifest_mono_16k
@@ -219,7 +221,9 @@ def normalize_result_segments(raw_segments: list[dict[str, Any]], offset: float 
             {
                 "start": float(seg_words[0]["start"]),
                 "end": float(seg_words[-1]["end"]),
-                "text": str(segment.get("text") or "").strip(),
+                "text": (str(segment.get("text") or "").strip()
+                         if segment.get("text") and len(seg_words) == len(segment["words"])
+                         else " ".join(w["word"] for w in seg_words)),
                 "words": seg_words,
             }
         )
@@ -275,12 +279,50 @@ def mlx_model_repo(model: str) -> str:
     return known.get(value, f"mlx-community/whisper-{value}-mlx")
 
 
-def iter_overlapped_chunks(audio: np.ndarray, chunk_seconds: float, overlap_seconds: float = 1.5):
+def source_boundaries(args, duration, seconds):
+    """Align long stretches to source time so a trim need not invalidate later chunks."""
+    offset = getattr(args, "input_offset", 0.)
+    manifest = getattr(args, "manifest", None)
+    if manifest:
+        clips = json.loads(Path(manifest).read_text(encoding="utf-8"))["clips"]
+    else:
+        clips = [dict(timeline_start=0., duration=duration+offset, source_offset=0.)]
+    points = set()
+    for clip in clips:
+        start = clip["timeline_start"] - offset
+        end = min(duration, start + clip["duration"])
+        if end - max(0., start) < seconds:
+            continue
+        origin = start - clip.get("source_offset", 0.)
+        point = max(0., start)
+        point += (origin - point) % seconds
+        while point < end:
+            points.add(round(point*SAMPLE_RATE)/SAMPLE_RATE)
+            point += seconds
+    # Short clips and gaps use the ordinary grid. Avoid tiny windows between competing tracks.
+    last = 0.
+    for point in sorted(points):
+        while point-last > seconds+1/SAMPLE_RATE:
+            last += seconds
+            yield last
+        if point-last >= 10 and duration-point >= 3:
+            yield point
+            last = point
+    yield duration
+
+
+def iter_overlapped_chunks(audio: np.ndarray, chunk_seconds: float, overlap_seconds: float = 1.5, args=None):
     duration = audio.size / SAMPLE_RATE
     chunk_seconds = max(60.0, float(chunk_seconds or 600.0))
+    boundaries = source_boundaries(args, duration, chunk_seconds) if args else iter([duration])
+    boundary = next(boundaries)
     logical_start = 0.0
     while logical_start < duration - 1e-6:
-        logical_end = min(duration, logical_start + chunk_seconds)
+        if logical_start >= boundary:
+            boundary = next(boundaries)
+        logical_end = min(boundary, logical_start + chunk_seconds)
+        if boundary - logical_end < 1 / SAMPLE_RATE:
+            logical_end = boundary
         physical_start = max(0.0, logical_start - (overlap_seconds if logical_start > 0 else 0.0))
         physical_end = min(duration, logical_end + (overlap_seconds if logical_end < duration else 0.0))
         a = int(round(physical_start * SAMPLE_RATE))
@@ -290,13 +332,13 @@ def iter_overlapped_chunks(audio: np.ndarray, chunk_seconds: float, overlap_seco
 
 
 def transcribe_chunks(audio, args, status_path, engine, device, model, decode):
-    """Reuse only complete chunks from this scan, including their overlap context."""
+    """Cache raw timing relative to each PCM chunk. Apply current boundaries and rules on every scan."""
     folder = getattr(args, "checkpoint_dir", None)
     seconds = min(args.chunk_seconds, 180) if folder else args.chunk_seconds
     duration = audio.size / SAMPLE_RATE
     segments = []
     language = probability = None
-    for index, (start, end, offset, chunk) in enumerate(iter_overlapped_chunks(audio, seconds)):
+    for index, (start, end, offset, chunk) in enumerate(iter_overlapped_chunks(audio, seconds, args=args if folder else None)):
         saved = None
         if folder:
             path = Path(folder) / f"{index:06d}.json"
@@ -310,7 +352,15 @@ def transcribe_chunks(audio, args, status_path, engine, device, model, decode):
                 pass
         t0 = time.monotonic()
         if saved is None:
-            result = decode(chunk)
+            cache = scan_cache.record("whisper", [2, *key[1:6], key[-1]]) if folder else None
+            result = scan_cache.read(cache)
+            if not isinstance(result.get("segments"), list):
+                raw = decode(chunk)
+                result = {"segments": normalize_result_segments(raw.get("segments") or []),
+                          "language": raw.get("language"), "language_probability": raw.get("language_probability")}
+                scan_cache.save(cache, result)
+            else:
+                log(f"Whisper cache hit: {start:.1f}-{end:.1f}s")
             records = normalize_result_segments(
                 result.get("segments") or [], offset=offset, keep_start=start,
                 keep_end=None if end >= duration - 1e-6 else end,
@@ -394,11 +444,12 @@ def transcribe_torch_whisper(audio: np.ndarray, args, status_path: Path | None, 
     model_dir.mkdir(parents=True, exist_ok=True)
     log(f"Whisper runtime: engine=torch-whisper device={device} model={args.model}")
     write_status(status_path, "loading_model", engine="torch-whisper", device=device, model=args.model, progress_seconds=0.0, duration_seconds=duration)
-    t0 = time.monotonic()
-    model = whisper.load_model(args.model, device=device, download_root=str(model_dir))
-    log(f"Whisper model ready: engine=torch-whisper device={device} load={time.monotonic()-t0:.1f}s")
+    model = None
 
     def decode(chunk):
+        nonlocal model
+        if model is None:
+            model = whisper.load_model(args.model, device=device, download_root=str(model_dir))
         return model.transcribe(
             chunk, language=language_arg, word_timestamps=True, condition_on_previous_text=False,
             beam_size=5, fp16=(device == "cuda"), verbose=None,
@@ -447,21 +498,13 @@ def transcribe_faster(audio: np.ndarray, args, status_path: Path | None, request
     log(f"Whisper runtime: engine=faster-whisper device={device} compute_type={compute_type} model={args.model}")
     write_status(status_path, "loading_model", engine="faster-whisper", device=device, model=args.model, progress_seconds=0.0, duration_seconds=duration)
 
-    try:
-        t0 = time.monotonic()
-        model = WhisperModel(args.model, device=device, compute_type=compute_type, download_root=str(model_dir))
-        log(f"Whisper model ready: engine=faster-whisper device={device} load={time.monotonic()-t0:.1f}s")
-    except Exception as exc:
-        if device == "cuda" and (args.engine or "auto").lower() == "auto":
-            log(f"faster-whisper CUDA init failed ({type(exc).__name__}: {exc}); falling back to CPU int8")
-            device, compute_type = "cpu", "int8"
-            model = WhisperModel(args.model, device=device, compute_type=compute_type, download_root=str(model_dir))
-        else:
-            raise
-
     language = None if not args.language or args.language.lower() == "auto" else args.language
+    model = None
 
     def decode(chunk):
+        nonlocal model
+        if model is None:
+            model = WhisperModel(args.model, device=device, compute_type=compute_type, download_root=str(model_dir))
         iterator, info = model.transcribe(
             chunk, language=language, beam_size=5, word_timestamps=True, vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 300}, condition_on_previous_text=True,
@@ -469,9 +512,19 @@ def transcribe_faster(audio: np.ndarray, args, status_path: Path | None, request
         return {"segments": [rec for seg in iterator if (rec := normalize_faster_segment(seg))],
                 "language": info.language, "language_probability": info.language_probability}
 
-    segments, detected_language, probability = transcribe_chunks(
-        audio, args, status_path, "faster-whisper", device, args.model, decode,
-    )
+    try:
+        segments, detected_language, probability = transcribe_chunks(
+            audio, args, status_path, "faster-whisper", device, args.model, decode,
+        )
+    except Exception as exc:
+        if device != "cuda" or (args.engine or "auto").lower() != "auto":
+            raise
+        log(f"CUDA failed ({exc}); retrying on CPU int8")
+        import copy
+        fallback = copy.copy(args)
+        fallback.compute_type = "int8"
+        model = None
+        return transcribe_faster(audio, fallback, status_path, "cpu")
     return segments, {
         "engine": "faster-whisper",
         "device": device,
@@ -533,6 +586,15 @@ def safe_tsv(value: object) -> str:
     return str(value or "").replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
 
 
+def audible_segments(audio, segments):
+    """Drop Whisper output entirely within digital silence, including cached output."""
+    for segment in segments:
+        start = max(0, round(segment["start"] * SAMPLE_RATE))
+        end = min(audio.size, round(segment["end"] * SAMPLE_RATE))
+        if end > start and audio[start:end].any():
+            yield segment
+
+
 def run_worker(args) -> int:
     status_path = Path(args.status_file).expanduser().resolve() if args.status_file else None
     write_status(status_path, "starting")
@@ -547,6 +609,7 @@ def run_worker(args) -> int:
     write_status(status_path, "runtime_selection", duration_seconds=duration, progress_seconds=0.0)
 
     segment_records, runtime = transcribe_audio(audio, args, status_path)
+    segment_records = list(audible_segments(audio, segment_records))
     del audio
     lang_prob = runtime.get("language_probability")
     prob_text = "n/a" if lang_prob is None else f"{float(lang_prob):.3f}"

@@ -60,6 +60,12 @@ function M.drag(d, x, y)
 end
 
 function M.editor(ui, disp, style, done)
+    -- Fusion can lay out siblings using the text width even if MinimumSize
+    -- makes the button wider. Size both modes from their full captions.
+    local mode_padding = "QPushButton { padding:6px 12px; font-weight:normal; }"
+    local inactive, active = style.quiet .. mode_padding, style.accent .. mode_padding
+    local exclude_label = "Exclude zones  ·  "
+    local area_hint = "Drag to select, move or resize the box."
     local dialog = disp:AddWindow({
         ID = "VideoArea", WindowTitle = "ClipTimbre  ·  Scan area", Geometry = {140, 96, 760, 565},
         WindowFlags = {Window=true, WindowTitleHint=true, WindowCloseButtonHint=true},
@@ -69,14 +75,15 @@ function M.editor(ui, disp, style, done)
         ui:HGroup { Weight = 0,
             ui:Label { ID = "Source", StyleSheet = style.section, Weight = 0 },
             ui:HGap(0,1),
-            ui:Label { ID = "Hint", Text = "Drag to select, move or resize the box.", StyleSheet = style.muted, Weight = 0 },
+            ui:Label { ID = "Hint", Text = area_hint, StyleSheet = style.muted,
+                Alignment = {AlignRight = true, AlignVCenter = true}, Weight = 0 },
         },
         ui:HGroup { ID = "Row", Spacing = 0, Weight = 1,
             ui:HGap(0,1), ui:Label { ID = "Frame", Text = "", Weight = 0 }, ui:HGap(0,1),
         },
         ui:HGroup { Weight = 0, Spacing = 8,
-            ui:Button { ID = "Include", Text = "Scan area", MinimumSize = {114, 0}, Weight = 0 },
-            ui:Button { ID = "Exclude", Text = "Exclude zones", MinimumSize = {158, 0}, Weight = 0 },
+            ui:Button { ID = "Include", Text = "Scan area", StyleSheet = active, Weight = 0 },
+            ui:Button { ID = "Exclude", Text = exclude_label .. "0", StyleSheet = inactive, Weight = 0 },
             ui:Button { ID = "RemoveZone", Text = "Remove", Weight = 0 },
             ui:Button { ID = "ClearZones", Text = "Clear zones", Weight = 0 },
             ui:HGap(0,1),
@@ -138,15 +145,18 @@ function M.editor(ui, disp, style, done)
             handles[i].Visible = not excluding or not not focus
         end
     end
+    local function update_zone_count(count)
+        items.Exclude.Text = exclude_label .. count
+        items.Hint.Text = excluding and (count == #shades and "Select a zone to edit or remove it." or "Drag to exclude an area.")
+            or area_hint
+    end
     local function mode(exclude, index)
         excluding, selected, drag = exclude, index, nil
-        items.Include.StyleSheet = exclude and style.quiet or style.accent
-        items.Exclude.StyleSheet = exclude and style.accent or style.quiet
-        items.Exclude.Text = "Exclude zones  ·  " .. #zones
+        items.Include.StyleSheet = exclude and inactive or active
+        items.Exclude.StyleSheet = exclude and active or inactive
+        update_zone_count(#zones)
         items.RemoveZone.Enabled = index ~= nil
         items.ClearZones.Enabled = #zones > 0
-        items.Hint.Text = exclude and (#zones == #shades and "Select a zone to edit or remove it." or "Drag to exclude a webcam, chat or overlay.")
-            or "Drag to select, move or resize the box."
         paint()
     end
     function dialog.On.Include.Clicked() mode(false) end
@@ -204,7 +214,7 @@ function M.editor(ui, disp, style, done)
                 selected = #zones + 1
                 drag.new = false
                 items.RemoveZone.Enabled, items.ClearZones.Enabled = true, true
-                items.Exclude.Text = "Exclude zones  ·  " .. selected
+                update_zone_count(selected)
             end
             if selected and next_rect ~= drag.r then zones[selected] = next_rect; paint() end
         elseif M.encode(next_rect) ~= M.encode(r) then r = next_rect; paint() end

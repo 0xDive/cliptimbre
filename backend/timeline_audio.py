@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import mmap
+import os
+from functools import wraps
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +27,28 @@ def _log_default(_: str) -> None:
     pass
 
 
+def shared_mix(loader):
+    @wraps(loader)
+    def load(path, input_offset=0.0, input_duration=None, **kwargs):
+        target = os.environ.get("CLIPTIMBRE_PCM")
+        if not target or Path(path).resolve() != Path(os.environ.get("CLIPTIMBRE_SOURCE", "")):
+            return loader(path, input_offset, input_duration, **kwargs)
+        key = (loader.__name__, str(Path(path).resolve()), float(input_offset), input_duration)
+        pcm = Path(target).with_suffix("." + hashlib.sha256(repr(key).encode()).hexdigest() + ".f32")
+        if not pcm.exists():
+            samples = loader(path, input_offset, input_duration, **kwargs)
+            temp = pcm.with_suffix(".part")
+            try:
+                samples.tofile(temp)
+                temp.replace(pcm)
+            except OSError:
+                temp.unlink(missing_ok=True)
+                return samples
+        return np.memmap(pcm, mode="c", dtype=np.float32)
+    return load
+
+
+@shared_mix
 def decode_mono_16k(
     path: Path,
     input_offset: float = 0.0,
@@ -160,12 +184,14 @@ def _mix_clip(target: np.ndarray, source: np.ndarray, gain: float) -> None:
         target[start:end] += source[start:end] * gain
 
 
+@shared_mix
 def load_manifest_mono_16k(
     manifest_path: Path,
     input_offset: float = 0.0,
     input_duration: float | None = None,
     *,
     log: Callable[[str], None] | None = None,
+    allow_silence: bool = False,
 ) -> np.ndarray:
     logger = log or _log_default
     payload = read_manifest(manifest_path)
@@ -217,7 +243,7 @@ def load_manifest_mono_16k(
     peak = max(float(mixed.max()), -float(mixed.min()))
     if peak > 1.0:
         mixed /= peak
-    if peak <= 1e-7:
+    if peak <= 1e-7 and not allow_silence:
         raise RuntimeError("Timeline manifest decoded only silence")
     return mixed
 
