@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import html
 from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 import json
@@ -171,10 +173,80 @@ def as_tsv(rows):
         yield f"{start:.4f}\t{end:.4f}\t{kind}\t{score:.4f}\t{' '.join(detail.split())}"
 
 
+def audio_checks(audio, holds, smart, faults, speech=()):
+    """Use 50 ms blocks. Smart Cut requires continuous quiet inside a confirmed hold."""
+    import numpy as np
+
+    blocks = audio[:len(audio)//800*800].reshape(-1, 800)
+    if not len(blocks):
+        return
+    rms = np.sqrt(np.einsum("ij,ij->i", blocks, blocks) / 800)
+    peaks = np.maximum(blocks.max(axis=1), -blocks.min(axis=1))
+
+    def spans(mask, minimum):
+        edges = np.flatnonzero(np.diff(mask, prepend=False, append=False))
+        for a, b in edges.reshape(-1, 2):
+            if b-a >= minimum:
+                yield a/20, b/20
+
+    if faults:
+        for a,b in spans(peaks < .0001, 60):
+            yield a, b, "Silence", 0, "Near silence for at least 3 seconds"
+        for a,b in spans(peaks >= .999, 3):
+            yield a, b, "Peak", 0, "Repeated peaks near full scale · check for clipping"
+        db = 20*np.log10(np.maximum(1e-6, rms))
+        loud = db[:len(db)//10*10].reshape(-1, 10)
+        levels = np.median(loud, axis=1)
+        for i in np.flatnonzero((np.diff(levels) > 20) & (levels[1:] > -10)):
+            yield i/2, i/2+1, "Level jump", 0, "Volume rose over 20 dB"
+    if smart:
+        still = np.zeros(len(blocks), dtype=bool)
+        for a,b in holds:
+            still[max(0, int(np.ceil(a*20))):int(b*20)] = True
+        for a,b in speech:
+            still[max(0, a//800-2):(b+799)//800+2] = False
+        for a,b in spans(still & (rms < .003) & (peaks < .02), 40):
+            yield a+.25, b-.25, "Smart Cut", 0, "Still picture and quiet audio · 250 ms retained on both sides"
+
+
+def transcript_rows(report):
+    for seg in report["segments"]:
+        yield seg["start"], seg["end"], "Transcript", 0, seg["text"]
+
+
+def subtitles(report, web=False, offset=0):
+    def stamp(ms):
+        seconds, fraction = divmod(ms, 1000)
+        minutes, seconds = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02}:{minutes:02}:{seconds:02}{'.' if web else ','}{fraction:03}"
+
+    lines = ["WEBVTT", ""] if web else []
+    previous = number = 0
+    for start, end, _, _, raw in transcript_rows(report):
+        text = " ".join(raw.split())
+        a, b = max(previous, round(1000*(offset+start))), round(1000*(offset+end))
+        if not text or b <= a:
+            continue
+        previous = b
+        number += 1
+        if not web:
+            lines.append(str(number))
+        lines.extend([f"{stamp(a)} --> {stamp(b)}", html.escape(text, quote=False), ""])
+    return "\n".join(lines)+"\n"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--search")
     parser.add_argument("--query")
+    parser.add_argument("--export", type=Path)
+    parser.add_argument("--origin", type=float, default=0.)
+    parser.add_argument("--samples-in", type=Path)
+    parser.add_argument("--voice-report", type=Path)
+    parser.add_argument("--smart", action="store_true")
+    parser.add_argument("--faults", action="store_true")
+    parser.add_argument("--replays", action="store_true")
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--audio", type=Path)
     parser.add_argument("--input-offset", type=float, default=0)
@@ -183,6 +255,7 @@ def main():
     parser.add_argument("--crop", default="0,0,100,100")
     parser.add_argument("--ignore-corners", action="store_true")
     parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--reactions", action="store_true")
     parser.add_argument("--highlights", action="store_true")
     parser.add_argument("--votes", type=Path)
     parser.add_argument("--duration", type=float)
@@ -190,19 +263,49 @@ def main():
     args = parser.parse_args()
     if args.search:
         sys.stdout.reconfigure(encoding="utf-8")
-        print("\n".join(as_tsv(search(json.loads(Path(args.search).read_text(encoding="utf-8")), args.query))))
+        report = json.loads(Path(args.search).read_text(encoding="utf-8"))
+        if args.export:
+            for ext in (".srt", ".vtt"):
+                args.export.with_suffix(ext).write_text(subtitles(report, ext==".vtt", args.origin), encoding="utf-8")
+            print("ok")
+        else:
+            rows = search(report, args.query) if args.query else transcript_rows(report)
+            print("\n".join(as_tsv(rows)))
         return
     events = []
-    if args.video:
+    checks, holds = [], []
+    if args.samples_in:
+        import numpy as np
+        sequences = []
+        for record in json.loads(args.samples_in.read_text(encoding="utf-8")):
+            t = record["origin"]
+            holds.extend((a+t,b+t) for a,b in record["holds"])
+            if args.replays:
+                frames = np.frombuffer(base64.b64decode(record["frames"]), dtype=np.uint8)
+                if frames.size:
+                    sequences.append((t, frames.reshape(-1, 9, 16)))
+            if args.faults:
+                for key, label in [("black", "Black frame"), ("stills", "Long freeze")]:
+                    checks.extend((a+t, b+t, label, 0, "Check source video") for a,b in record[key])
+        if args.replays:
+            events.extend(repeats(sequences))
+    elif args.video:
         filters = picture_filters(parse_crop(args.crop), args.ignore_corners, [parse_crop(v, 2) for v in args.exclude], fps=2)
         clips = json.loads(args.video.read_text(encoding="utf-8"))["clips"]
         events.extend(repeats(sample_video(clips, filters)))
     if args.audio or args.manifest:
         from timeline_audio import decode_mono_16k, load_manifest_mono_16k
         load = load_manifest_mono_16k if args.manifest else decode_mono_16k
-        audio = load(args.manifest or args.audio, args.input_offset, args.input_duration)
-        events.extend(reactions(audio))
-    results = sorted(events)
+        options = {"allow_silence": True} if args.manifest and args.faults else {}
+        audio = load(args.manifest or args.audio, args.input_offset, args.input_duration, **options)
+        if args.smart or args.faults:
+            speech = []
+            if args.voice_report:
+                speech = json.loads(args.voice_report.read_text(encoding="utf-8"))["vad"]["regions_samples"]
+            checks.extend(audio_checks(audio, holds, args.smart, args.faults, speech))
+        if not (args.smart or args.faults) or args.reactions or args.highlights:
+            events.extend(reactions(audio))
+    results = sorted(events + checks)
     if args.highlights:
         votes = []
         if args.votes and args.votes.exists():

@@ -1,4 +1,4 @@
-"""Run selected ClipTimbre checks sequentially, with a cancellable process tree."""
+"""Run selected ClipTimbre checks in two lanes with cancellable process trees."""
 from __future__ import annotations
 
 import json
@@ -49,7 +49,11 @@ def input_state(plan):
                 paths.update(Path(clip["path"]) for clip in clips)
             if flag == "--data-dir" and stage == "voice":
                 active = path / "active_profile.txt"
-                if active.exists():
+                paths.add(active)
+                if "--speakers" in args:
+                    paths.update((path / "profiles").glob("*/refs/ref_*.wav"))
+                    paths.update((path / "profiles").glob("*/profile.json"))
+                elif active.exists():
                     name = active.read_text(encoding="utf-8").strip()
                     paths.update((path / "profiles" / name / "refs").glob("ref_*.wav"))
     stamps = {}
@@ -80,34 +84,73 @@ def run(folder):
         print("Scan inputs have changed. Start a new scan.", file=sys.stderr)
         return 4
     publish(inputs, state)
-    for i, (stage, *options) in enumerate(plan):
-        if request(folder):
-            return request(folder)
-        script = Path(__file__).with_name(STAGES[stage])
-        completed = folder / f"{stage}.done"
+    settings = folder / "scan.json"
+    config = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    env = os.environ.copy()
+    if config.get("cache"):
+        env["CLIPTIMBRE_CACHE"] = str(folder.parent.parent / "cache")
+    # Audio consumers run in order, so only one process can populate the mapping.
+    audio = [args for stage, *args in plan if stage != "video" and
+             ("--audio" in args or "--manifest" in args)]
+    if len(audio) > 1 and any(stage in ("safety", "moments") for stage, *_ in plan):
+        args = audio[0]
+        flag = "--audio" if "--audio" in args else "--manifest"
+        env["CLIPTIMBRE_SOURCE"] = str(Path(args[args.index(flag)+1]).resolve())
+        env["CLIPTIMBRE_PCM"] = str(folder / "mix.f32")
+    waiting = {}
+    finished = set()
+    for stage, *options in plan:
         outputs = [Path(options[j+1]) for j, flag in enumerate(options)
-                   if flag in ("--output", "--output-json", "--output-tsv")]
-        if completed.exists() and all(path.is_file() for path in outputs):
+                   if flag in ("--output", "--output-json", "--output-tsv", "--samples-out", "--speakers")]
+        if (folder / f"{stage}.done").exists() and all(path.is_file() for path in outputs):
+            finished.add(stage)
             continue
         if stage == "safety":
             options.extend(["--checkpoint-dir", str(folder / "transcript")])
-        publish(folder / "stage", f"{stage} {i+1} {len(plan)}")
-        proc = subprocess.Popen([sys.executable, "-X", "utf8", str(script), *options],
-                                start_new_session=os.name != "nt", creationflags=NO_WINDOW)
-        last = 0
-        while proc.poll() is None:
-            code = request(folder)
-            if code:
-                stop(proc)
-                return code
+        waiting[stage] = options
+    active = {}
+    last = 0
+    started = time.monotonic()
+    elapsed_file = folder / "elapsed"
+    previous = float(elapsed_file.read_text()) if elapsed_file.exists() else 0
+    try:
+        while waiting or active:
+            if request(folder):
+                return request(folder)
+            for stage in list(waiting):
+                if stage != "video" and any(k != "video" for k in active):
+                    continue
+                if stage == "moments" and "--samples-in" in waiting[stage] and ("video" in active or "video" in waiting):
+                    continue
+                script = Path(__file__).with_name(STAGES[stage])
+                active[stage] = subprocess.Popen(
+                    [sys.executable, "-X", "utf8", str(script), *waiting.pop(stage)],
+                    start_new_session=os.name != "nt", creationflags=NO_WINDOW, env=env)
+                current = next((k for k in active if k != "video"), "video")
+                publish(folder / "stage", f"{current} {len(finished)+1} {len(plan)}")
+            for stage, proc in list(active.items()):
+                if proc.poll() is None:
+                    continue
+                del active[stage]
+                if proc.returncode:
+                    return 1
+                publish(folder / f"{stage}.done", "1")
+                finished.add(stage)
+                if active:
+                    publish(folder / "stage", f"{next(iter(active))} {len(finished)+1} {len(plan)}")
             if time.monotonic() - last >= 3 or not last:
                 publish(folder / "heartbeat", str(int(time.time())))
                 last = time.monotonic()
-            time.sleep(.2)
-        if proc.returncode:
-            return 1
-        publish(completed, "1")
-    return 0 if input_state(plan) == state else 4
+            if active:
+                time.sleep(.2)
+        return 0 if input_state(plan) == state else 4
+    finally:
+        for proc in active.values():
+            stop(proc)
+        elapsed = previous + time.monotonic() - started
+        publish(elapsed_file, str(elapsed))
+        if config.get("duration") and elapsed > 0:
+            publish(folder / "speed", f"{config['duration']/elapsed:.2f}×  ·  {elapsed:.1f} s")
 
 
 if __name__ == "__main__":

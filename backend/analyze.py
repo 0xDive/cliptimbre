@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
@@ -284,6 +285,45 @@ def similarity_scores(ref_emb: torch.Tensor, embeddings: torch.Tensor) -> list[f
         return []
     ref = ref_emb.expand(embeddings.shape[0], -1)
     return [float(x) for x in F.cosine_similarity(ref, embeddings, dim=-1).tolist()]
+
+
+def incremental_embeddings(speaker, batches, device, database, namespace, total, width):
+    """Reuse unchanged windows, even when a splice changes their timeline positions."""
+    database.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(database, timeout=1)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS windows (k BLOB PRIMARY KEY, embedding BLOB NOT NULL)")
+        result = []
+        reused = processed = 0
+        prefix = hashlib.sha256(f"{namespace}/{device}".encode())
+        for batch, lengths in batches:
+            keys, values, missing = [], [], []
+            for i, row in enumerate(batch.numpy()):
+                digest = prefix.copy()
+                digest.update(lengths[i].numpy().tobytes())
+                digest.update(memoryview(row))
+                key = digest.digest()
+                keys.append(key)
+                hit = db.execute("SELECT embedding FROM windows WHERE k=?", (key,)).fetchone()
+                if hit and len(hit[0]) == width * 4:
+                    values.append(np.frombuffer(hit[0], dtype=np.float32))
+                    reused += 1
+                else:
+                    values.append(None)
+                    missing.append(i)
+            if missing:
+                encoded = encode_batches(speaker, iter([(batch[missing], lengths[missing])]), device)
+                for i, embedding in zip(missing, encoded.numpy()):
+                    values[i] = embedding
+                    db.execute("INSERT OR REPLACE INTO windows VALUES (?, ?)", (keys[i], embedding.tobytes()))
+            result.append(torch.from_numpy(np.stack(values)))
+            processed += len(batch)
+            if len(result) % 25 == 0 or processed == total:
+                db.commit()
+                log(f"speaker windows: {processed}/{total}, reused {reused}")
+        return torch.cat(result)
+    finally:
+        db.close()
 
 
 def merge_hits(
@@ -649,7 +689,9 @@ def main() -> int:
     source.add_argument("--manifest", help="timeline audio manifest JSON for already-cut timelines")
     p.add_argument("--input-offset", type=float, default=0.0)
     p.add_argument("--input-duration", type=float, default=None)
+    p.add_argument("--speakers", type=Path, help="Compare other saved profiles against the same windows")
     p.add_argument("--rendered", action="store_true", help="cache a temporary Resolve render by its decoded audio")
+    p.add_argument("--external-reference", type=float, help="Absolute source time when reference is outside In/Out")
     p.add_argument("--reference-start", type=float, required=True)
     p.add_argument("--reference-duration", type=float, default=10.0)
     p.add_argument("--threshold", type=float, default=0.35)
@@ -718,25 +760,32 @@ def main() -> int:
         return vad_model
 
     profile_name, profile_paths = active_profile_reference_paths(args.data_dir.expanduser())
-    references: list[torch.Tensor] = []
-    reference_mode = "profile" if profile_paths else "timeline"
-    for ref_path in profile_paths:
-        try:
-            cleaned = collect_reference_speech(load_mono_16k(ref_path), get_vad())
-            if cleaned.numel() >= int(0.8 * SAMPLE_RATE):
-                references.append(cleaned)
-            else:
-                log(f"profile reference ignored (too little speech): {ref_path.name}")
-        except Exception as exc:
-            log(f"profile reference ignored ({type(exc).__name__}: {exc}): {ref_path.name}")
+    def usable_samples(paths):
+        references = []
+        for ref_path in paths:
+            try:
+                cleaned = collect_reference_speech(load_mono_16k(ref_path), get_vad())
+                if cleaned.numel() >= int(0.8 * SAMPLE_RATE):
+                    references.append(cleaned)
+                else:
+                    log(f"profile reference ignored (too little speech): {ref_path.name}")
+            except Exception as exc:
+                log(f"profile reference ignored ({type(exc).__name__}: {exc}): {ref_path.name}")
+        return references
 
+    references = usable_samples(profile_paths)
+    reference_mode = "profile" if references else "timeline"
     if not references:
-        if args.reference_start < 0:
+        if args.reference_start < 0 and args.external_reference is None:
             raise RuntimeError("The active profile has no sample with enough speech; set a temporary reference")
         reference_mode = "timeline"
         ref_start = round(args.reference_start * SAMPLE_RATE)
         ref_end = ref_start + round(args.reference_duration * SAMPLE_RATE)
-        raw_reference = get_wav()[ref_start:ref_end]
+        if args.external_reference is not None:
+            load = load_manifest_16k if manifest_path else load_mono_16k
+            raw_reference = load(manifest_path or audio_path, args.external_reference, args.reference_duration)
+        else:
+            raw_reference = get_wav()[ref_start:ref_end]
         if raw_reference.numel() < int(0.8 * SAMPLE_RATE):
             raise RuntimeError("Reference region contains less than 0.8 seconds of audio")
         reference = collect_reference_speech(raw_reference, get_vad())
@@ -790,6 +839,13 @@ def main() -> int:
 
         def encode_timeline(device: str) -> torch.Tensor:
             batches = window_batches(get_wav(), window_meta, args.batch_size)
+            if cache_path is not None:
+                try:
+                    return incremental_embeddings(speaker, batches, device, cache_path.parent / "windows.sqlite",
+                                                  cache_key({}, args), len(window_meta), ref_emb.shape[-1])
+                except (OSError, sqlite3.Error) as exc:
+                    log(f"window cache unavailable: {exc}")
+                    batches = window_batches(get_wav(), window_meta, args.batch_size)
             return encode_batches(speaker, batches, device, total=len(window_meta))
 
         try:
@@ -809,6 +865,28 @@ def main() -> int:
                     log(f"embedding cache saved: {cache_path.name}")
             except OSError as exc:
                 log(f"embedding cache save failed ({type(exc).__name__}: {exc})")
+
+    if args.speakers:
+        from moments import as_tsv
+        rows = []
+        for profile in sorted((args.data_dir / "profiles").glob("*")):
+            if not profile.is_dir() or profile.name == profile_name:
+                continue
+            refs = usable_samples(sorted((profile / "refs").glob("ref_*.wav")))
+            if not refs:
+                continue
+            metadata = profile / "profile.json"
+            try:
+                settings = json.loads(metadata.read_text(encoding="utf-8")) if metadata.exists() else {}
+                threshold = float(settings.get("threshold", args.threshold))
+            except (OSError, ValueError, TypeError, AttributeError):
+                log(f"Invalid threshold for {profile.name}, using current settings")
+                threshold = args.threshold
+            centroid = centroid_reference_embedding(speaker, refs, speaker_device)
+            extra = evidence_hits(window_meta, similarity_scores(centroid, timeline_embeddings), threshold, args.hop)
+            for match in merge_hits(extra, args.merge_gap, speech):
+                rows.append((match["start"], match["end"], "Speaker", match["score"], profile.name))
+        args.speakers.write_text("\n".join(as_tsv(sorted(rows))), encoding="utf-8")
 
     scores = similarity_scores(ref_emb, timeline_embeddings)
     hits = evidence_hits(window_meta, scores, args.threshold, args.hop)

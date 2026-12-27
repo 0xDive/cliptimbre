@@ -22,3 +22,35 @@ assert(not crop.decode("95,75,10,5", 2))
 local gesture = crop.begin(zone,300,240,1000,500)
 gesture.minimum = 2
 assert(crop.encode(crop.drag(gesture,251,200)) == "25,40,2,2")
+
+-- Fusion sizes the row from its initial captions. Include the counter even
+-- before the editor first opens, and keep it current while drawing.
+local fields, events = {}, {}
+local function widget(_, props)
+    if type(props) ~= "table" then return {} end
+    if props.ID then fields[props.ID], events[props.ID] = props, {} end
+    props.SetParent, props.SetAttribute = function() end, function() end
+    props.Geometry = {0,0,0,0}
+    return props
+end
+local ui = {Button=widget, Label=widget, CheckBox=widget, HGroup=widget, VGroup=widget, HGap=widget}
+local disp = {AddWindow=function(_, props)
+    events[props.ID] = {}
+    return {On=events, GetItems=function() return fields end, Show=function() end, ActivateWindow=function() end}
+end}
+local open = crop.editor(ui, disp, {quiet="quiet", accent="accent"}, function() end)
+assert(fields.Exclude.Text:match("0$") and not fields.Exclude.MinimumSize and not fields.Include.MinimumSize)
+local zones = {}
+for i=1,7 do zones[i]={i*10,10,i*10+5,20} end
+open({width=720,height=405,mapped=1,total=1,path="preview.png"},1,crop.full(),false,zones)
+events.Exclude.Clicked()
+local hint = fields.Hint.Text
+assert(fields.Exclude.Text:match("7$"))
+events.VideoArea.MousePress({Button="LeftButton",Pos={100,200}})
+events.VideoArea.MouseRelease({Pos={160,280}})
+assert(fields.Exclude.Text:match("8$") and fields.Hint.Text~=hint and fields.RemoveZone.Enabled)
+events.RemoveZone.Clicked()
+assert(fields.Exclude.Text:match("7$") and fields.Hint.Text==hint)
+events.ClearZones.Clicked()
+assert(fields.Exclude.Text:match("0$") and not fields.ClearZones.Enabled)
+print("Scan area captions and exclusion limits passed")

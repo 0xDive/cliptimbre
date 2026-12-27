@@ -2,4 +2,4 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-exec "$HERE/install_macos.sh" --uninstall "$@"
+exec bash "$HERE/install_macos.sh" --uninstall "$@"

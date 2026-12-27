@@ -149,6 +149,7 @@ local win = disp:AddWindow({
     ID = "ClipTimbreWindow",
     WindowTitle = "ClipTimbre",
     Geometry = {120, 72, 760, 636},
+    MinimumSize = {720, 620},
     Spacing = 0,
     StyleSheet = ROOT_STYLE,
 }, ui:VGroup {
@@ -186,6 +187,8 @@ local win = disp:AddWindow({
             ui:HGroup {
                 Weight = 0, Spacing = 8,
                 ui:ComboBox { ID = "ProfileChoice", Events = { Activated = true },
+                    -- Keep the full names in the popup without sizing the whole row to the longest one.
+                    StyleSheet = "QComboBox { qproperty-sizeAdjustPolicy: AdjustToMinimumContentsLengthWithIcon; }",
                     ToolTip = "Choose a saved voice profile", Weight = 1 },
                 ui:Button { ID = "AddSample", Text = "Add sample",
                     ToolTip = "Save clean speech at the playhead to this profile.", Weight = 0 },
@@ -230,7 +233,7 @@ local win = disp:AddWindow({
                 ui:HGap(0, 1),
                 ui:Button { ID = "PlayPause", Text = "Preview", Weight = 0 },
                 ui:Button { ID = "TightenPauses", Text = "Tighten short pauses",
-                    ToolTip = "Review the proposed cuts before confirming. Manual review markers are skipped.", Weight = 0 },
+                    ToolTip = "Shorten automatic pauses on a copy. Review-only pauses stay intact.", Weight = 0 },
             },
             separator("PauseSeparator"),
             ui:HGroup {
@@ -244,7 +247,7 @@ local win = disp:AddWindow({
                 Weight = 0, Spacing = 8,
                 ui:Label { Text = "Track", StyleSheet = STYLE_MUTED, Weight = 0 },
                 ui:SpinBox { ID = "VideoPauseTrack", Minimum = 1, Maximum = 128, Value = 1, Weight = 0, Events = {ValueChanged=true} },
-                ui:Button { ID = "SelectArea", Text = "Select area…", MinimumSize = {110,0}, Weight = 0,
+                ui:Button { ID = "SelectArea", Text = "Select area…", Weight = 0,
                     ToolTip = "Drag a box on a source frame to choose where to look for motion." },
                 ui:Label { ID = "AreaSummary", Text = "Full frame", StyleSheet = STYLE_MUTED, Weight = 1 },
                 ui:Button { ID = "ResetArea", Text = "Reset", StyleSheet = STYLE_QUIET, Weight = 0, Visible = false },
@@ -262,19 +265,17 @@ local win = disp:AddWindow({
                 ui:Button { ID = "ScanYouTube", Text = "Scan timeline", StyleSheet = STYLE_ACCENT_BUTTON, Weight = 0 },
                 ui:Button { ID = "RebuildYouTubeMarkers", Text = "Rebuild markers", Enabled = false,
                     ToolTip = "Place timeline markers from the saved scan.", Weight = 0 },
-                ui:HGap(0, 1),
-                ui:Label { ID = "YTCountHigh", Text = "HIGH 0", StyleSheet = STYLE_MICRO, ToolTip = "Pink timeline markers", Weight = 0 },
-                ui:Label { ID = "YTCountReview", Text = "REVIEW 0", StyleSheet = STYLE_MICRO, ToolTip = "Cyan timeline markers", Weight = 0 },
-                ui:Label { ID = "YTCountPersonal", Text = "PERSONAL 0", StyleSheet = STYLE_MICRO, ToolTip = "Sand timeline markers", Weight = 0 },
-                ui:Label { Text = "MUTED", StyleSheet = STYLE_MICRO, ToolTip = "Fuchsia timeline markers", Weight = 0 },
+                ui:Label { ID = "YTCounts", Text = "", StyleSheet = STYLE_MICRO, Weight = 1,
+                    Alignment = {AlignRight = true, AlignVCenter = true},
+                    ToolTip = "Timeline markers: HIGH (pink), REVIEW (cyan), PERSONAL (sand), MUTED (fuchsia)" },
             },
 
             ui:HGroup {
                 Weight = 0,
                 Spacing = 8,
-                ui:Label { ID = "YTScanRuntime", Text = "Runtime: —", StyleSheet = STYLE_MUTED, Weight = 0 },
-                ui:Label { ID = "YTProgressBar", Text = "0%", StyleSheet = STYLE_PROGRESS, Weight = 0 },
-                ui:Label { ID = "YTProgressText", Text = "Idle", StyleSheet = STYLE_MUTED, WordWrap = true, Weight = 1 },
+                ui:Label { ID = "YTScanRuntime", Text = "Runtime: —", StyleSheet = STYLE_MUTED, WordWrap = true, Weight = 4 },
+                ui:Label { ID = "YTProgressBar", Text = "0%", StyleSheet = STYLE_PROGRESS, Weight = 1 },
+                ui:Label { ID = "YTProgressText", Text = "Idle", StyleSheet = STYLE_MUTED, WordWrap = true, Weight = 8 },
             },
 
             ui:HGroup {
@@ -399,7 +400,7 @@ local win = disp:AddWindow({
                 ui:HGap(0, 1),
                 ui:Button { ID = "NavDiagnostics", Text = "Diagnostics", Weight = 0 },
             },
-            ui:Label { ID = "SettingsStatus", Text = "", StyleSheet = STYLE_MUTED, Weight = 0 },
+            ui:Label { ID = "SettingsStatus", Text = "", WordWrap = true, StyleSheet = STYLE_MUTED, Weight = 0 },
             ui:VGap(0, 1),
         },
 
@@ -420,8 +421,13 @@ local win = disp:AddWindow({
                 ui:Button { ID = "RefreshLog", Text = "Refresh log", Weight = 0 },
                 ui:Button { ID = "OpenLog", Text = "Open log", Weight = 0 },
                 ui:Button { ID = "OpenData", Text = "Open data folder", Weight = 0 },
-                ui:Button { ID = "ClearCache", Text = "Clear cache", StyleSheet = STYLE_DANGER_BUTTON, Weight = 0 },
                 ui:HGap(0, 1),
+            },
+            ui:HGroup { Weight = 0, Spacing = 6,
+                ui:Label { ID = "CacheSize", Text = "Analysis cache", StyleSheet = STYLE_MUTED, WordWrap = true, Weight = 1 },
+                ui:Button { ID = "CacheRefresh", Text = "Measure", Weight = 0 },
+                ui:ComboBox { ID = "CacheGroup", Weight = 0 },
+                ui:Button { ID = "ClearCache", Text = "Clear selected", StyleSheet = STYLE_DANGER_BUTTON, Weight = 0 },
             },
             ui:TextEdit {
                 ID = "LogView",
@@ -476,7 +482,13 @@ local win = disp:AddWindow({
             },
             ui:HGroup { Weight = 0,
                 ui:CheckBox { ID = "CheckHighlights", Text = "Highlights", Checked = true, Weight = 1 },
-                ui:Label { Text = "Ranks reactions and any replays found in this scan.", StyleSheet = STYLE_MUTED, Weight = 2 },
+                ui:CheckBox { ID = "CheckSmart", Text = "Smart Cut", ToolTip = "Find quiet stretches inside still video. Review in Moments.", Weight = 1 },
+                ui:CheckBox { ID = "CheckFaults", Text = "Technical checks", Weight = 1 },
+            },
+            ui:HGroup { Weight = 0,
+                ui:CheckBox { ID = "CheckSpeakers", Text = "All voice profiles", ToolTip = "Includes Voice. Compare saved speakers using the same audio windows.", Weight = 1 },
+                ui:CheckBox { ID = "CheckRange", Text = "In/Out only", Weight = 1 },
+                ui:Label { Text = "Range results in Moments", StyleSheet = STYLE_MUTED, Weight = 1 },
             },
             ui:HGroup { Weight = 0,
                 ui:Label { ID = "ScanArea", Text = "", StyleSheet = STYLE_MUTED, Weight = 1 },
@@ -499,6 +511,8 @@ local win = disp:AddWindow({
             ui:HGroup { Weight = 0,
                 ui:LineEdit { ID = "Phrase", PlaceholderText = "Find a word or phrase in the latest transcript", Weight = 1 },
                 ui:Button { ID = "FindPhrase", Text = "Search", Weight = 0 },
+                ui:Button { ID = "Transcript", Text = "Transcript", Weight = 0 },
+                ui:Button { ID = "ExportSubs", Text = "Export SRT + VTT", Weight = 0 },
             },
             ui:HGroup { Weight = 0,
                 ui:ComboBox { ID = "MomentFilter", Events = {Activated=true}, Weight = 0 },
@@ -507,6 +521,13 @@ local win = disp:AddWindow({
             },
             ui:Tree { ID = "MomentList", RootIsDecorated = false, AlternatingRowColors = true,
                 Events = {ItemClicked=true, ItemDoubleClicked=true}, Weight = 1 },
+            ui:HGroup { Weight = 0, Spacing = 6,
+                ui:Button { ID = "MarkText", Text = "Toggle cut", Weight = 0 },
+                ui:Button { ID = "EditText", Text = "Cut marked", Enabled = false, Weight = 0 },
+                ui:Button { ID = "EditSmart", Text = "Apply Smart Cut", ToolTip = "Remove all Smart Cut candidates on a copy", Weight = 0 },
+                ui:Button { ID = "EditHighlights", Text = "Build highlights", Weight = 0 },
+                ui:Label { Text = "Tracks stay editable on the copy", StyleSheet = STYLE_MUTED, WordWrap = true, Weight = 1 },
+            },
             ui:Label { ID = "MomentHint", Text = "", WordWrap = true, StyleSheet = STYLE_MUTED, Weight = 0 },
             ui:HGroup { Weight = 0, Spacing = 7,
                 ui:Button { ID = "PlayMoment", Text = "Preview", Weight = 0 },
@@ -524,7 +545,8 @@ local win = disp:AddWindow({
         ID = "FooterBar", Weight = 0, Spacing = 8,
         ui:Label { ID = "FooterDot", Text = "●", StyleSheet = STYLE_SUCCESS, Weight = 0 },
         ui:Label { ID = "FooterStatus", Text = "Ready", StyleSheet = STYLE_MUTED, WordWrap = true, Weight = 1 },
-        ui:Button { ID = "PauseChecks", Text = "Pause", Visible = false, Weight = 0 },
+        -- Reserve room for the longer caption when a scan is suspended.
+        ui:Button { ID = "PauseChecks", Text = "Resume", Visible = false, Weight = 0 },
         ui:Button { ID = "StopChecks", Text = "Cancel scan", Visible = false, Weight = 0,
             ToolTip = "Stop and discard this scan, including its saved progress." },
         ui:Button { ID = "Refresh", Text = "Refresh", StyleSheet = STYLE_QUIET, Weight = 0 },
@@ -558,7 +580,8 @@ local areas, exclusions = {}, {}
 local moment_rows, phrase_rows, hold_rows, source_rows, shown_rows = {}, {}, {}, {}, {}
 local preview_job, selected_row, moment_profile
 local refresh_moments, restore_preset
-local checks = {"Voice","Speech","Safety","Video","Replays","Reactions","Highlights"}
+local checks = {"Voice","Speech","Safety","Video","Replays","Reactions","Highlights","Smart","Faults","Speakers","Range"}
+local marked_text = {}
 local function refresh_area()
     local area = areas[itm.VideoPauseTrack.Value]
     local n = #(exclusions[itm.VideoPauseTrack.Value] or {})
@@ -572,6 +595,10 @@ local function refresh_area()
 end
 
 local PAGE_IDS = {"VoicePage", "PausesPage", "YouTubePage", "ProfilesPage", "SettingsPage", "DiagnosticsPage", "AboutPage", "ScanPage", "MomentsPage"}
+
+local function set_risk_counts(high, review, personal)
+    itm.YTCounts.Text = string.format("HIGH %d    REVIEW %d    PERSONAL %d    MUTED", high, review, personal)
+end
 
 local function update_scan_tab()
     itm.NavYouTube.Text = "YouTube Safety"
@@ -847,9 +874,7 @@ local function update_snapshot(message)
         cached_events = {}
         risk_empty_message = "Could not read the current timeline."
         if selected_page == PAGE_YOUTUBE then refresh_risk_tree() end
-        itm.YTCountHigh.Text = "HIGH 0"
-        itm.YTCountReview.Text = "REVIEW 0"
-        itm.YTCountPersonal.Text = "PERSONAL 0"
+        set_risk_counts(0, 0, 0)
         youtube_summary = "Timeline unavailable"
         youtube_tooltip = ""
         update_scan_tab()
@@ -873,6 +898,7 @@ local function update_snapshot(message)
     itm.RebuildYouTubeMarkers.Enabled = timeline_available and snap.youtube_valid and not active_scan
     itm.AutoCensor.Enabled = timeline_available and snap.youtube_valid and snap.youtube_events > 0 and not active_scan
     if changed or moment_profile ~= snap.profile then
+        marked_text = {}
         moment_profile = snap.profile
         areas, exclusions = {}, {}
         moment_rows, phrase_rows, hold_rows, source_rows, shown_rows = {}, {}, {}, {}, {}
@@ -888,6 +914,7 @@ local function update_snapshot(message)
         end
         if selected_page == PAGE_MOMENTS then refresh_moments() end
     end
+    itm.ScanProfile.ToolTip = snap.profile
     itm.ScanProfile.Text = "Scan preset  ·  " .. compact_context(snap.profile, 30)
     itm.CheckSources.Enabled = timeline_available
     itm.RunChecks.Enabled = timeline_available and not active_scan
@@ -908,6 +935,7 @@ local function update_snapshot(message)
     local sample_count = string.format("%d sample%s", snap.reference_count, snap.reference_count == 1 and "" or "s")
     itm.VoiceProfileSummary.Text = sample_count .. (snap.has_reference and "  ·  Temporary reference set" or "")
     itm.FindStreamer.Enabled = timeline_available and (snap.reference_count > 0 or snap.has_reference == true)
+    itm.ProfileManagementContext.ToolTip = snap.profile
     itm.ProfileManagementContext.Text = voice_summary .. "  ·  " .. sample_count
     if snap.profile ~= selected_profile then show_active_profile(snap.profile) end
 
@@ -925,19 +953,19 @@ local function update_snapshot(message)
     end
     itm.YTScanRuntime.ToolTip = youtube_tooltip
     update_scan_tab()
-    itm.YTCountHigh.Text = "HIGH " .. tostring(snap.youtube_high)
-    itm.YTCountReview.Text = "REVIEW " .. tostring(snap.youtube_review)
     local personal_count = 0
     if snap.youtube_valid then
         for _, event in ipairs(cached_events or {}) do
             if tostring(event.category or "") == "directed_insult" then personal_count = personal_count + 1 end
         end
     end
-    itm.YTCountPersonal.Text = "PERSONAL " .. tostring(personal_count)
+    set_risk_counts(snap.youtube_high, snap.youtube_review, personal_count)
     itm.YTScanRuntime.Text = "Runtime: " .. rt
     itm.SettingEngineRuntime.Text = "Current runtime: " .. rt
-    itm.DiagnosticsSummary.Text = compact_context(string.format("%s · %s (%d samples) · %d high / %d review",
-        timeline_available and snap.timeline or "No timeline open", snap.profile, snap.reference_count, snap.youtube_high, snap.youtube_review), 120)
+    local timeline_name = timeline_available and snap.timeline or "No timeline open"
+    local counts = string.format(" (%d samples) · %d high / %d review", snap.reference_count, snap.youtube_high, snap.youtube_review)
+    itm.DiagnosticsSummary.Text = compact_context(timeline_name, 20) .. " · " .. compact_context(snap.profile, 20) .. counts
+    itm.DiagnosticsSummary.ToolTip = timeline_name .. " · " .. snap.profile .. counts
     if message then itm.FooterStatus.Text = timeline_available and message or "No timeline open" end
     itm.FooterDot.StyleSheet = timeline_available and STYLE_SUCCESS or STYLE_MUTED
 end
@@ -965,17 +993,15 @@ local function run_timeline_ui_action(label, fn)
     itm.FooterDot.StyleSheet = STYLE_WARN
     itm.FooterStatus.Text = label .. "…"
     win:Hide()
-    if bmd and bmd.wait then bmd.wait(0.2) end
-    local ok, err = pcall(fn)
-    if bmd and bmd.wait then bmd.wait(0.1) end
+    local ok, result = pcall(fn)
     win:Show()
     set_page(selected_page)
     busy = false
-    if ok then update_snapshot(label .. " — done")
+    if ok then update_snapshot(result and ("Created " .. result:GetName()) or (label .. " — cancelled"))
     else
         itm.FooterDot.StyleSheet = STYLE_ERROR
-        itm.FooterStatus.Text = compact_context(label .. " — " .. tostring(err):gsub("^.-:%d+: ", ""), 100)
-        print("ClipTimbre UI error: " .. tostring(err))
+        itm.FooterStatus.Text = compact_context(label .. " — " .. tostring(result):gsub("^.-:%d+: ", ""), 100)
+        print("ClipTimbre UI error: " .. tostring(result))
     end
 end
 
@@ -1045,13 +1071,13 @@ restore_preset = function(apply)
     itm.LoadPreset.Enabled = raw ~= nil
     if not raw then
         if apply then error("Save a preset for this profile first") end
-        for _, name in ipairs(checks) do itm["Check"..name].Checked = true end
+        for i, name in ipairs(checks) do itm["Check"..name].Checked = i<=7 end
         itm.VideoPauseTrack.Value, itm.IgnoreCorners.Checked = 1, false
         refresh_area()
         return
     end
     local flags, track, corners, rest = raw:match("^([01]+)|(%d+)|([01])(.*)$")
-    if not flags or #flags ~= #checks then error("Invalid scan preset") end
+    if not flags or (#flags ~= #checks and #flags ~= 7) then error("Invalid scan preset") end
     areas, exclusions = {}, {}
     for group in rest:gmatch("|([^|]+)") do
         local id, box, zones = group:match("^(%d+):([%d,]+)(.*)$")
@@ -1083,6 +1109,7 @@ local function attach_checks(job)
     active_scan = job
     itm.RunChecks.Visible, itm.ProfileChoice.Enabled, itm.ScanYouTube.Enabled = false, false, false
     itm.PauseChecks.Visible, itm.StopChecks.Visible, itm.BackgroundHint.Visible = true, true, true
+    itm.PauseChecks.Text = "Pause"
     itm.PauseChecks.Enabled, itm.StopChecks.Enabled = false, true
     itm.FooterDot.StyleSheet = STYLE_WARN
     itm.ScanSummary.Text, itm.FooterStatus.Text = "Starting checks…", "Starting checks…"
@@ -1162,15 +1189,29 @@ function win.On.PlayPause.Clicked()
     show_error("Pause changed. Refresh the list.")
 end
 
-local filters = {"All moments", "Highlights", "Reactions", "Replays", "Video pauses", "Search results"}
+local filters = {"All moments", "Highlights", "Reactions", "Replays", "Video pauses", "Search / transcript", "Smart Cut", "Technical checks", "Speakers"}
 for _,name in ipairs(filters) do itm.MomentFilter:AddItem(name) end
 itm.MomentFilter.CurrentIndex = 0
-local function select_row(row)
-    selected_row = row
+local selected_item
+local function select_row(row, item)
+    selected_row, selected_item = row, item
     itm.PlayMoment.Enabled, itm.JumpMoment.Enabled = row ~= nil, row ~= nil
-    local rate = row and not row.rated and row.kind ~= "Phrase" and row.kind ~= "Video pause"
+    itm.MarkText.Enabled = row and (row.kind=="Phrase" or row.kind=="Transcript") or false
+    local rate = row and not row.rated and (row.kind=="Highlight" or row.kind=="Replay" or row.kind=="Shout?" or row.kind=="Laughter?")
     itm.KeepMoment.Enabled, itm.SkipMoment.Enabled = not not rate, not not rate
-    itm.MomentHint.Text = row and row.detail or "Double-click to jump. Reactions are estimates based on sound patterns."
+    itm.MomentHint.ToolTip = row and row.detail or ""
+    itm.MomentHint.Text = row and compact_context(row.detail, 80) or "Double-click to jump. Reactions are estimates based on sound patterns."
+end
+
+-- Fusion sizes buttons from their initial captions. Keep changing numbers in the flexible summary.
+local smart_duration = 0
+local function update_moment_summary()
+    local count = 0
+    for _ in pairs(marked_text) do count = count + 1 end
+    itm.EditText.Enabled = count > 0
+    itm.MomentSummary.Text = #shown_rows .. (#shown_rows == 1 and " result" or " results")
+        .. (count > 0 and ("  ·  " .. count .. " marked") or "")
+        .. (smart_duration > 0 and ("  ·  Smart Cut " .. format_clock(smart_duration)) or "")
 end
 
 refresh_moments = function()
@@ -1180,13 +1221,22 @@ refresh_moments = function()
     itm.MomentList:Clear()
     select_row(nil)
     for _,r in ipairs(source) do
-        if filter==0 or filter>=4 or (filter==1 and r.kind=="Highlight") or
+        if filter==0 or filter==4 or filter==5 or (filter==6 and r.kind=="Smart Cut") or
+            (filter==7 and ({Silence=true,Peak=true,["Level jump"]=true,["Long freeze"]=true,["Black frame"]=true})[r.kind]) or
+            (filter==8 and r.kind=="Speaker") or (filter==1 and r.kind=="Highlight") or
             (filter==2 and (r.kind=="Laughter?" or r.kind=="Shout?")) or (filter==3 and r.kind=="Replay") then
             shown_rows[#shown_rows+1] = r
-            add_row(itm.MomentList,#shown_rows,{format_clock(r.start),string.format("%.1f s",r.finish-r.start),r.kind,r.detail})
+            add_row(itm.MomentList,#shown_rows,{format_clock(r.start),string.format("%.1f s",r.finish-r.start),marked_text[r] and "Cut" or r.kind,r.detail})
         end
     end
-    itm.MomentSummary.Text = #shown_rows .. " results"
+    local smart, highlights = 0, 0
+    for _,row in ipairs(moment_rows) do
+        if row.kind=="Smart Cut" then smart=smart+row.finish-row.start end
+        if row.kind=="Highlight" then highlights=highlights+1 end
+    end
+    itm.EditSmart.Enabled, itm.EditHighlights.Enabled = smart>0, highlights>0
+    smart_duration = smart
+    update_moment_summary()
     if #shown_rows==0 then
         itm.MomentHint.Text = filter==5 and "No matches. Try a shorter phrase." or
             filter==4 and "Mark video pauses on the Pauses tab first." or "Run the selected checks on Analyze to see suggestions."
@@ -1210,8 +1260,11 @@ end
 function win.On.MomentFilter.Activated()
     if itm.MomentFilter.CurrentIndex==4 then review_holds() else refresh_moments() end
 end
-local function lookup()
-    local ok, rows = pcall(sv.lookup,tostring(itm.Phrase.Text or ""))
+local function lookup(transcript)
+    local query
+    if not transcript then query=tostring(itm.Phrase.Text or "") end
+    marked_text = {}
+    local ok, rows = pcall(sv.lookup,query)
     if not ok then
         phrase_rows = {}
         itm.MomentFilter.CurrentIndex = 5
@@ -1226,16 +1279,38 @@ local function lookup()
     itm.FooterStatus.Text = "Transcript searched"
     itm.FooterDot.StyleSheet = STYLE_SUCCESS
 end
+function win.On.Transcript.Clicked() lookup(true) end
+function win.On.ExportSubs.Clicked()
+    run_action("Export subtitles",function() sv.lookup(nil,true) end)
+end
+function win.On.MarkText.Clicked()
+    local row=selected_row
+    if not row or (row.kind~="Phrase" and row.kind~="Transcript") then return end
+    marked_text[row]=not marked_text[row] or nil
+    update_moment_summary()
+    if selected_item then selected_item.Text[2]=marked_text[row] and "Cut" or row.kind end
+end
+function win.On.EditText.Clicked()
+    local rows={}
+    for row in pairs(marked_text) do rows[#rows+1]=row end
+    run_timeline_ui_action("Text edit",function() return sv.edit_copy(rows,"Text") end)
+end
+function win.On.EditSmart.Clicked()
+    run_timeline_ui_action("Smart Cut",function() return sv.edit_copy(moment_rows,"Smart Cut") end)
+end
+function win.On.EditHighlights.Clicked()
+    run_timeline_ui_action("Highlights",function() return sv.edit_copy(moment_rows,"Highlight") end)
+end
 function win.On.FindPhrase.Clicked() lookup() end
 function win.On.Phrase.ReturnPressed() lookup() end
 function win.On.MomentList.ItemClicked(ev)
-    if ev.item then select_row(shown_rows[tonumber(ev.item.WhatsThis[0])]) end
+    if ev.item then select_row(shown_rows[tonumber(ev.item.WhatsThis[0])], ev.item) end
 end
 local function jump_moment()
     if selected_row then jump(nil, function() return sv.jump_seconds(last_context_key, selected_row.start) end) end
 end
 function win.On.MomentList.ItemDoubleClicked(ev)
-    if ev.item then select_row(shown_rows[tonumber(ev.item.WhatsThis[0])]); jump_moment() end
+    if ev.item then select_row(shown_rows[tonumber(ev.item.WhatsThis[0])], ev.item); jump_moment() end
 end
 function win.On.JumpMoment.Clicked() jump_moment() end
 function win.On.PlayMoment.Clicked() preview(selected_row) end
@@ -1246,6 +1321,7 @@ local function rate(vote)
     local ok, err = pcall(sv.rate_moment, kind, vote)
     if not ok then show_error(err); return end
     row.rated = vote
+    itm.MomentHint.ToolTip = ""
     itm.MomentHint.Text = "Saved for future highlights  ·  " .. kind .. (vote=="keep" and "  ↑" or "  ↓")
     itm.KeepMoment.Enabled, itm.SkipMoment.Enabled = false, false
 end
@@ -1301,14 +1377,16 @@ local function poll_checks_ui()
         return
     end
     if job.options.safety then
-        phrase_rows = {}
+        phrase_rows, marked_text = {}, {}
         itm.YTProgressBar.Text = "100%"
         itm.YTProgressText.Text = "Transcript ready. Search on Moments."
     end
-    if job.options.video then hold_rows = sv.video_rows() end
-    if job.options.reactions or job.options.replays or job.options.highlights then
+    if job.options.video and not job.region then hold_rows = sv.video_rows() end
+    if job.options.reactions or job.options.replays or job.options.highlights or job.options.smart or job.options.faults or job.options.speakers or job.region then
         moment_rows = status.rows
-        for _,row in ipairs(moment_rows) do row.track = job.options.track end
+        for _,row in ipairs(moment_rows) do
+            row.track, row.layout, row.key = job.options.track, job.layout, job.context_key
+        end
         itm.MomentFilter.CurrentIndex = 0
     end
     if selected_page == PAGE_MOMENTS then refresh_moments() end
@@ -1345,6 +1423,7 @@ function win.On.NavSettings.Clicked(ev)
     if selected_page ~= PAGE_SETTINGS and selected_page ~= PAGE_DIAGNOSTICS then
         load_settings()
         itm.SettingsStatus.Text = ""
+        itm.SettingsStatus.ToolTip = ""
     end
     set_page(PAGE_SETTINGS)
 end
@@ -1543,10 +1622,12 @@ function win.On.SaveSettings.Clicked(ev)
     local ok, err = pcall(function() sv.save_config(patch) end)
     if ok then
         itm.SettingsStatus.Text = "Saved"
+        itm.SettingsStatus.ToolTip = ""
         itm.SettingsStatus.StyleSheet = STYLE_SUCCESS
         update_snapshot("Settings saved")
     else
-        itm.SettingsStatus.Text = "Error: " .. tostring(err)
+        itm.SettingsStatus.Text = compact_context("Error: " .. tostring(err), 80)
+        itm.SettingsStatus.ToolTip = tostring(err)
         itm.SettingsStatus.StyleSheet = STYLE_ERROR
     end
 end
@@ -1559,7 +1640,14 @@ end
 function win.On.RefreshLog.Clicked(ev) pcall(function() itm.LogView.PlainText = sv.get_log_tail(220) end); itm.FooterStatus.Text = "Log refreshed" end
 function win.On.OpenLog.Clicked(ev) pcall(sv.open_log) end
 function win.On.OpenData.Clicked(ev) pcall(sv.open_app_folder) end
-function win.On.ClearCache.Clicked(ev) run_action("Clear cache", sv.clear_cache) end
+for _,group in ipairs({"Voice","Whisper","Video","All"}) do itm.CacheGroup:AddItem(group) end
+itm.CacheGroup.CurrentIndex=0
+function win.On.CacheRefresh.Clicked()
+    run_action("Measure cache",function() itm.CacheSize.Text=sv.cache_info() end)
+end
+function win.On.ClearCache.Clicked()
+    run_action("Clear cache",function() itm.CacheSize.Text=sv.cache_info(itm.CacheGroup.CurrentText) end)
+end
 
 -- About & updates -----------------------------------------------------------
 local function show_update_info()

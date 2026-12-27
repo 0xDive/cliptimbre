@@ -31,8 +31,6 @@
   "pause_trim_review_max_seconds": 8.0,
   "pause_trim_edge_protect_seconds": 1.5,
   "pause_trim_min_delete_seconds": 0.35,
-  "pause_trim_require_backup": true,
-  "pause_trim_ui_delay_seconds": 0.08,
   "audio_source_mode": "auto",
   "ad_safety_model": "small",
   "ad_safety_language": "auto",
