@@ -721,6 +721,7 @@ def main() -> int:
     p.add_argument("--cache-dir", default=str(APP_DIR / "cache"))
     p.add_argument("--cache", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--analysis-id")
+    p.add_argument("--reply-evidence", action="store_true")
     p.add_argument("--output", required=True)
     p.add_argument("--output-tsv")
     args = p.parse_args()
@@ -997,6 +998,12 @@ def main() -> int:
         "speech_matches": speech_matches,
         "segments": segments,
     }
+    if args.reply_evidence:
+        # A missed match is not a speaker change. Require voiced windows far
+        # below the chosen profile's threshold, ignoring borderline windows.
+        cutoff = min(.32, args.threshold-.17)
+        other = evidence_hits(window_meta, [1-s for s in scores], 1-cutoff, args.hop)
+        payload["different_voice"] = [[s["start"], s["end"]] for s in other if s["score"] >= 1-cutoff]
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 

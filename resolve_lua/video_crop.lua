@@ -60,14 +60,15 @@ function M.drag(d, x, y)
 end
 
 function M.editor(ui, disp, style, done)
+    local tr = style.tr or function(text) return text end
     -- Fusion can lay out siblings using the text width even if MinimumSize
     -- makes the button wider. Size both modes from their full captions.
     local mode_padding = "QPushButton { padding:6px 12px; font-weight:normal; }"
     local inactive, active = style.quiet .. mode_padding, style.accent .. mode_padding
-    local exclude_label = "Exclude zones  ·  "
-    local area_hint = "Drag to select, move or resize the box."
+    local exclude_label = tr("Exclude zones  ·  ")
+    local area_hint = tr("Drag to select, move or resize the box.")
     local dialog = disp:AddWindow({
-        ID = "VideoArea", WindowTitle = "ClipTimbre  ·  Scan area", Geometry = {140, 96, 760, 565},
+        ID = "VideoArea", WindowTitle = tr("ClipTimbre  ·  Scan area"), Geometry = {140, 96, 760, 565},
         WindowFlags = {Window=true, WindowTitleHint=true, WindowCloseButtonHint=true},
         Events = {MousePress=true, MouseMove=true, MouseRelease=true}, StyleSheet = style.root,
     }, ui:VGroup {
@@ -82,19 +83,19 @@ function M.editor(ui, disp, style, done)
             ui:HGap(0,1), ui:Label { ID = "Frame", Text = "", Weight = 0 }, ui:HGap(0,1),
         },
         ui:HGroup { Weight = 0, Spacing = 8,
-            ui:Button { ID = "Include", Text = "Scan area", StyleSheet = active, Weight = 0 },
+            ui:Button { ID = "Include", Text = tr("Scan area"), StyleSheet = active, Weight = 0 },
             ui:Button { ID = "Exclude", Text = exclude_label .. "0", StyleSheet = inactive, Weight = 0 },
-            ui:Button { ID = "RemoveZone", Text = "Remove", Weight = 0 },
-            ui:Button { ID = "ClearZones", Text = "Clear zones", Weight = 0 },
+            ui:Button { ID = "RemoveZone", Text = tr("Remove"), Weight = 0 },
+            ui:Button { ID = "ClearZones", Text = tr("Clear zones"), Weight = 0 },
             ui:HGap(0,1),
-            ui:CheckBox { ID = "Mask", Text = "Ignore corners", Weight = 0, Events = {Toggled=true} },
+            ui:CheckBox { ID = "Mask", Text = tr("Ignore corners"), Weight = 0, Events = {Toggled=true} },
         },
         ui:HGroup { Weight = 0, Spacing = 8,
-            ui:Button { ID = "Full", Text = "Full frame", Weight = 0 },
-            ui:Button { ID = "Center", Text = "Center", Weight = 0 },
+            ui:Button { ID = "Full", Text = tr("Full frame"), Weight = 0 },
+            ui:Button { ID = "Center", Text = tr("Center"), Weight = 0 },
             ui:HGap(0,1),
-            ui:Button { ID = "Cancel", Text = "Cancel", StyleSheet = style.quiet, Weight = 0 },
-            ui:Button { ID = "Apply", Text = "Use area", StyleSheet = style.accent, Weight = 0 },
+            ui:Button { ID = "Cancel", Text = tr("Cancel"), StyleSheet = style.quiet, Weight = 0 },
+            ui:Button { ID = "Apply", Text = tr("Use area"), StyleSheet = style.accent, Weight = 0 },
         },
     })
     local items = dialog:GetItems()
@@ -111,7 +112,7 @@ function M.editor(ui, disp, style, done)
     for i=1,8 do shades[i] = overlay("border:1px dashed #ded1bc; background:rgba(12,12,12,190);") end
     local outline = overlay("border:1px solid white; background:transparent;")
     for i=1,4 do handles[i] = overlay("background:white; border:1px solid #222;") end
-    local r, drag, w, h, background, preview
+    local r, drag, w, h, background, preview, webcam
     local function masked() return items.Mask.Checked == true or tonumber(items.Mask.Checked) == 1 end
     local function paint()
         local x,y = round(r[1]*w/100), round(r[2]*h/100)
@@ -147,8 +148,8 @@ function M.editor(ui, disp, style, done)
     end
     local function update_zone_count(count)
         items.Exclude.Text = exclude_label .. count
-        items.Hint.Text = excluding and (count == #shades and "Select a zone to edit or remove it." or "Drag to exclude an area.")
-            or area_hint
+        items.Hint.Text = excluding and (count == #shades and tr("Select a zone to edit or remove it.") or tr("Drag to exclude an area."))
+            or (webcam and tr("Draw around your webcam only.") or area_hint)
     end
     local function mode(exclude, index)
         excluding, selected, drag = exclude, index, nil
@@ -173,8 +174,17 @@ function M.editor(ui, disp, style, done)
     end
     function dialog.On.VideoArea.Close() finish(false) end
     function dialog.On.Cancel.Clicked() finish(false) end
-    function dialog.On.Apply.Clicked() finish(true) end
-    function dialog.On.Full.Clicked() r = M.full(); mode(false) end
+    function dialog.On.Apply.Clicked()
+        if webcam and M.encode(r) == M.encode(M.full()) then
+            items.Hint.Text = tr("Select just the webcam area.")
+            return
+        end
+        finish(true)
+    end
+    function dialog.On.Full.Clicked()
+        r = M.full()
+        if webcam then finish(true) else mode(false) end
+    end
     function dialog.On.Center.Clicked() r = {15,15,85,85}; mode(false) end
     function dialog.On.Mask.Toggled() if preview then paint() end end
     -- Fusion sends these events to the window, in window-local coordinates.
@@ -202,6 +212,7 @@ function M.editor(ui, disp, style, done)
             if drag then drag.minimum = 2 end
         else
             drag = M.begin(r, x,y,w,h)
+            if webcam and drag then drag.minimum = 5 end
         end
         if drag then drag.ox,drag.oy = ox,oy end
     end
@@ -222,13 +233,19 @@ function M.editor(ui, disp, style, done)
     function dialog.On.VideoArea.MouseMove(ev) motion(ev) end
     function dialog.On.VideoArea.MouseRelease(ev) motion(ev); drag = nil end
 
-    return function(source, track, selection, corners, exclusions)
+    return function(source, track, selection, corners, exclusions, camera)
+        webcam = camera == true
+        for _,id in ipairs({"Include","Exclude","RemoveZone","ClearZones","Mask","Center"}) do
+            items[id].Visible = not webcam
+        end
+        items.Full.Text = webcam and tr("Disable webcam") or tr("Full frame")
+        items.Apply.Text = webcam and tr("Use webcam") or tr("Use area")
         zones = {}
         for i, zone in ipairs(exclusions or {}) do zones[i] = zone end
         preview, r, w, h = source, selection, source.width, source.height
-        items.Source.Text = "V" .. track .. (source.playhead and "  ·  At playhead" or "  ·  Sample frame")
+        items.Source.Text = "V" .. track .. (source.playhead and tr("  ·  At playhead") or tr("  ·  Sample frame"))
         if source.mapped < source.total then
-            items.Source.Text = items.Source.Text .. string.format("  ·  %d of %d clips supported", source.mapped, source.total)
+            items.Source.Text = items.Source.Text .. string.format(tr("  ·  %d of %d clips supported"), source.mapped, source.total)
         end
         items.Mask.Checked = corners
         frame.FixedSize = {w,h}

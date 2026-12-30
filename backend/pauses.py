@@ -38,6 +38,90 @@ def speech_inside_segment(speech: list[tuple[float, float]], start: float, end: 
     return out
 
 
+def pause_row(index, segment, start, end, keep, reason):
+    return {
+        "index": index,
+        "streamer_segment": segment,
+        "start": start, "end": end, "duration": end-start,
+        "target": keep, "delete_start": start + keep/2, "delete_end": end - keep/2,
+        "delete_duration": max(0.0, end-start-keep),
+        "action": "review" if reason else "auto",
+        "reason": reason,
+    }
+
+
+def quiet_intervals(audio, db, speech_samples=None, holds=None, *, include_all=False):
+    """20 ms runs below a level or outside speech, measured on the edited mix."""
+    import numpy as np
+
+    blocks = audio[:len(audio)//320*320].reshape(-1, 320)
+    if not len(blocks):
+        return
+    if speech_samples is not None:
+        quiet = np.ones(len(blocks), dtype=bool)
+        for start, end in speech_samples:
+            quiet[start//320:(end+319)//320] = False
+    else:
+        # A short loud transient must break the run even when its RMS is low.
+        level = 10 ** (db / 20)
+        power = np.einsum("ij,ij->i", blocks, blocks) / 320
+        quiet = (power <= level**2) & (blocks.max(axis=1) <= 4*level) & (blocks.min(axis=1) >= -4*level)
+    if not include_all and quiet.all():
+        return  # A silent or misrouted mix is not evidence for removing a whole video.
+    if holds is not None:
+        still = np.zeros(len(blocks), dtype=bool)
+        for start, end in holds:
+            still[max(0, int(np.ceil(start*50))):int(end*50)] = True
+        quiet &= still
+    edges = np.flatnonzero(np.diff(quiet, prepend=False, append=False))
+    for first, last in edges.reshape(-1, 2):
+        yield float(first/50), float(last/50)
+
+
+def recorded_intervals(intervals, manifest=None, offset=0):
+    """Exclude holes between timeline clips and join adjacent edits at sample precision."""
+    if not manifest:
+        yield from intervals
+        return
+    from timeline_audio import read_manifest, SAMPLE_RATE
+
+    def position(seconds):
+        return round((seconds-offset)*SAMPLE_RATE) / SAMPLE_RATE
+
+    covered = normalize_speech([
+        (position(c["timeline_start"]), position(c["timeline_start"] + c["duration"]))
+        for c in read_manifest(manifest)["clips"]
+    ])
+    for start, end in intervals:
+        yield from speech_inside_segment(covered, start, end)
+
+
+def long_pauses(intervals, minimum, target, *, speech=(), min_delete=.35, no_activity=False):
+    """List long gaps without applying the short-pause review ceiling."""
+    pauses = []
+    speech = normalize_speech(speech)
+    for start, end in intervals:
+        if end - start < minimum - 1e-7:
+            continue
+        keep = min(end-start, target)
+        reason = ""
+        if no_activity:
+            reason = "no_activity"
+        elif end-start-keep < min_delete:
+            reason = "too_short"
+        elif speech_inside_segment(speech, start+keep/2, end-keep/2):
+            reason = "other_speech"
+        pauses.append(pause_row(len(pauses)+1, 0, start, end, keep, reason))
+    return pauses
+
+
+def speaker_gaps(matches):
+    # Use confirmed matches from before display grouping or marker padding.
+    regions = normalize_speech([(s["start"],s["end"]) for s in matches])
+    for (_, start), (end, _) in zip(regions, regions[1:]):
+        yield start, end
+
+
 def find_pause_candidates(
     segments: list[dict],
     speech: list[tuple[float, float]],
@@ -78,10 +162,7 @@ def find_pause_candidates(
         # safety margin until a fresh scan provides independent speaker evidence.
         safely_inside = inside and gap_start >= regions[index][0] + edge_protect and gap_end <= regions[index][1] - edge_protect
         keep = min(target_pause, gap)
-        delete_start = gap_start + keep * 0.5
-        delete_end = gap_end - keep * 0.5
-        delete_duration = max(0.0, delete_end - delete_start)
-        if delete_duration < min_delete:
+        if gap - keep < min_delete:
             continue
         if gap > max_auto_pause:
             reason = "long"
@@ -91,26 +172,34 @@ def find_pause_candidates(
             reason = "unconfirmed_voice"
         else:
             reason = ""
-        pauses.append({
-            "index": len(pauses) + 1,
-            "streamer_segment": max(1, index + 1),
-            "start": gap_start,
-            "end": gap_end,
-            "duration": gap,
-            "target": keep,
-            "delete_start": delete_start,
-            "delete_end": delete_end,
-            "delete_duration": delete_duration,
-            "action": "review" if reason else "auto",
-            "reason": reason,
-        })
+        pauses.append(pause_row(len(pauses)+1, max(1, index+1), gap_start, gap_end, keep, reason))
     return pauses
+
+
+def detect_speech(samples, pad_ms=20, min_silence_ms=120):
+    """Return speech intervals in samples of the mono 16 kHz mix."""
+    from timeline_audio import SAMPLE_RATE
+    import torch
+    from silero_vad import get_speech_timestamps, load_silero_vad
+
+    torch.set_num_threads(1)
+    wav = torch.from_numpy(samples)
+    minimum, maximum = torch.aminmax(wav)
+    peak = max(-minimum.item(), maximum.item())
+    if peak > 1.0:
+        wav.div_(peak)
+    timestamps = get_speech_timestamps(
+        wav, load_silero_vad(), sampling_rate=SAMPLE_RATE, threshold=0.5,
+        min_speech_duration_ms=250, speech_pad_ms=max(0, pad_ms),
+        min_silence_duration_ms=max(30, min_silence_ms), return_seconds=False,
+    )
+    return [(span["start"], span["end"]) for span in timestamps]
 
 
 def main() -> int:
     from timeline_audio import SAMPLE_RATE, decode_mono_16k, load_manifest_mono_16k, source_identity
 
-    p = argparse.ArgumentParser(description="Find removable silent pauses inside known streamer regions")
+    p = argparse.ArgumentParser(description="Find speech gaps, silence or pauses of a selected speaker")
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--audio")
     source.add_argument("--manifest")
@@ -118,7 +207,9 @@ def main() -> int:
     p.add_argument("--rendered", action="store_true")
     p.add_argument("--input-offset", type=float, default=0.0)
     p.add_argument("--input-duration", type=float, default=None)
-    p.add_argument("--result", required=True, help="latest_result.json from speaker search")
+    p.add_argument("--mode", choices=("short", "speaker", "dialogue", "silence"), default="short")
+    p.add_argument("--silence-db", type=float, default=-42)
+    p.add_argument("--result", type=Path, help="Voice report for speaker-specific scans")
     p.add_argument("--analysis-id")
     p.add_argument("--plan-id")
     p.add_argument("--min-pause", type=float, default=0.80)
@@ -135,10 +226,14 @@ def main() -> int:
 
     audio_path = Path(args.audio).expanduser().resolve() if args.audio else None
     manifest_path = Path(args.manifest).expanduser().resolve() if args.manifest else None
-    result_path = Path(args.result).expanduser().resolve()
+    needs_voice = args.mode in ("short", "speaker")
+    if needs_voice and not args.result:
+        p.error("Speaker-specific pauses require a voice report")
+    if not needs_voice and args.cached_render:
+        p.error("Pass the actual audio for a standalone pause scan")
     output_path = Path(args.output).expanduser().resolve()
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    if args.analysis_id is not None and payload.get("analysis_id") != args.analysis_id:
+    payload = json.loads(args.result.read_text(encoding="utf-8")) if needs_voice else {}
+    if needs_voice and args.analysis_id is not None and payload.get("analysis_id") != args.analysis_id:
         raise RuntimeError("Find Streamer results changed. Run Find Streamer again")
     segments = payload.get("segments") or []
     vad = payload.get("vad") or {}
@@ -159,43 +254,42 @@ def main() -> int:
     else:
         if args.cached_render:
             raise RuntimeError("No matching rendered speech regions; run Find Streamer again")
-        import torch
-        from silero_vad import get_speech_timestamps, load_silero_vad
-
-        torch.set_num_threads(1)
         if manifest_path is not None:
-            samples = load_manifest_mono_16k(manifest_path, args.input_offset, args.input_duration, log=log)
+            samples = load_manifest_mono_16k(manifest_path, args.input_offset, args.input_duration,
+                                               log=log, allow_silence=not needs_voice)
         else:
             assert audio_path is not None
             samples = decode_mono_16k(audio_path, args.input_offset, args.input_duration, log=log)
-        wav = torch.from_numpy(samples)
-        minimum, maximum = torch.aminmax(wav)
-        peak = max(-minimum.item(), maximum.item())
-        if peak > 1.0:
-            wav.div_(peak)
-        duration = wav.numel() / SAMPLE_RATE
-        timestamps = get_speech_timestamps(
-            wav, load_silero_vad(), sampling_rate=SAMPLE_RATE, threshold=0.5,
-            min_speech_duration_ms=250, speech_pad_ms=max(0, args.vad_pad_ms),
-            min_silence_duration_ms=max(30, args.vad_min_silence_ms), return_seconds=False,
-        )
-        detected = [(span["start"], span["end"]) for span in timestamps]
+        duration = len(samples) / SAMPLE_RATE
+        detected = [] if args.mode == "silence" else detect_speech(samples, args.vad_pad_ms, args.vad_min_silence_ms)
         if source_identity(audio_path, manifest_path, args.input_offset, args.input_duration) != identity:
             raise RuntimeError("The source audio changed during the pause scan")
     speech = [(start / SAMPLE_RATE, end / SAMPLE_RATE) for start, end in detected]
     log(f"pause scan VAD regions: {len(speech)}")
 
-    pauses = find_pause_candidates(
-        segments,
-        speech,
-        min_pause=max(0.1, args.min_pause),
-        target_pause=max(0.0, args.target_pause),
-        max_auto_pause=max(args.min_pause, args.max_auto_pause),
-        review_max_pause=max(args.max_auto_pause, args.review_max_pause),
-        edge_protect=max(0.0, args.edge_protect),
-        min_delete=max(0.05, args.min_delete),
-        speech_matches=payload.get("speech_matches"),
-    )
+    if args.mode == "short":
+        pauses = find_pause_candidates(
+            segments,
+            speech,
+            min_pause=max(0.1, args.min_pause),
+            target_pause=max(0.0, args.target_pause),
+            max_auto_pause=max(args.min_pause, args.max_auto_pause),
+            review_max_pause=max(args.max_auto_pause, args.review_max_pause),
+            edge_protect=max(0.0, args.edge_protect),
+            min_delete=max(0.05, args.min_delete),
+            speech_matches=payload.get("speech_matches"),
+        )
+    else:
+        no_activity = False
+        if args.mode == "speaker":
+            intervals = speaker_gaps(payload["speech_matches"])
+        else:
+            intervals = list(quiet_intervals(samples, args.silence_db,
+                                             detected if args.mode == "dialogue" else None, include_all=True))
+            no_activity = len(intervals) == 1 and intervals[0][0] == 0 and intervals[0][1] >= duration-.02
+        pauses = long_pauses(recorded_intervals(intervals, manifest_path, args.input_offset),
+                             args.min_pause, args.target_pause, min_delete=args.min_delete,
+                             speech=speech if args.mode == "speaker" else (), no_activity=no_activity)
 
     auto = [x for x in pauses if x["action"] == "auto"]
     review = [x for x in pauses if x["action"] == "review"]
@@ -226,6 +320,8 @@ def main() -> int:
                     "version": 1,
                     "duration_seconds": duration,
                     "settings": {
+                        "mode": args.mode,
+                        "silence_db": args.silence_db,
                         "min_pause": args.min_pause,
                         "target_pause": args.target_pause,
                         "max_auto_pause": args.max_auto_pause,

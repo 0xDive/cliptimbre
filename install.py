@@ -41,6 +41,7 @@ def utility_directory() -> Path:
 def check_runtime(python: Path) -> bool:
     check = (
         "import torch, torchaudio, silero_vad, soundfile, imageio_ffmpeg; "
+        "import onnxruntime, tokenizers, safetensors.numpy, yaml; from huggingface_hub import hf_hub_download; "
         "from speechbrain.inference.speaker import SpeakerRecognition; "
         "import importlib.util, subprocess; "
         "assert any(importlib.util.find_spec(m) for m in ('faster_whisper', 'mlx_whisper', 'whisper')); "

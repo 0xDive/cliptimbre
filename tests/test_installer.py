@@ -46,6 +46,8 @@ class InstallerTests(unittest.TestCase):
 
     def test_install_and_uninstall_preserve_local_data(self):
         self.data.mkdir(parents=True)
+        language = self.data / "ui_language.txt"
+        language.write_text("ru\n", encoding="ascii")
         profile = self.data / "active_profile.txt"
         profile.write_text("Existing profile\n", encoding="utf-8")
         config = self.data / "config.json"
@@ -61,8 +63,11 @@ class InstallerTests(unittest.TestCase):
         launcher = self.utility / install.SOURCE_LAUNCHER.name
         self.assertEqual(launcher.read_bytes(), install.SOURCE_LAUNCHER.read_bytes())
         self.assertEqual((self.data / "VERSION").read_text().strip(), install.VERSION)
-        for path in ["backend/moments.py", "backend/preview.py", "backend/scan_queue.py", "resolve/video_crop.lua", "resolve/panel.lua"]:
+        for path in ["backend/moments.py", "backend/auto_edit.py", "backend/clip_context.py",
+                     "backend/semantic_search.py", "backend/youtube_visual.py", "backend/preview.py", "backend/scan_queue.py",
+                     "resolve/video_crop.lua", "resolve/panel.lua", "resolve/localization.lua", "resolve/ru.lua"]:
             self.assertTrue((self.data / path).is_file())
+        self.assertEqual(language.read_text(encoding="ascii"), "ru\n")
         self.assertTrue((self.data / "backend/profile.py").is_file())
         self.assertTrue((self.data / "backend/process_utils.py").is_file())
         self.assertTrue((self.data / "resolve/windows_process.lua").is_file())
