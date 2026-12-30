@@ -13,14 +13,16 @@ import time
 from process_utils import NO_WINDOW
 
 
-def ranges(start, end, duration):
+def ranges(start, end, duration, *, clip=False):
+    if clip:
+        return [(max(0, start), min(duration, end))]
     a, b = max(0, start-3), min(duration, end+3)
     if end-start <= 25:
         return [(a, b)]
     return [(a, start+3), (end-3, b)]
 
 
-def render(folder, start, end, duration, output):
+def render(folder, start, end, duration, output, *, clip=False):
     import imageio_ffmpeg
     from timeline_audio import materialize_manifest_wav
 
@@ -28,7 +30,7 @@ def render(folder, start, end, duration, output):
     video = folder / "video.json"
     clips = json.loads(video.read_text(encoding="utf-8"))["clips"] if video.exists() else []
     parts = []
-    for i, (a, b) in enumerate(ranges(start, end, duration)):
+    for i, (a, b) in enumerate(ranges(start, end, duration, clip=clip)):
         length = b-a
         audio = folder / f"{i}.wav"
         if (folder / "audio.json").exists():
@@ -65,7 +67,7 @@ def render(folder, start, end, duration, output):
         part = folder / f"{i}.mp4"
         args.extend(["-map", f"{len(filters)//2+1}:a", "-t", str(length), "-c:v", "libx264",
                      "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(part)])
-        subprocess.run(args, creationflags=NO_WINDOW, check=True, timeout=90)
+        subprocess.run(args, creationflags=NO_WINDOW, check=True, timeout=max(90, length * 2))
         parts.append(part)
     if len(parts) == 1:
         parts[0].replace(output)
@@ -82,6 +84,7 @@ def main():
     parser.add_argument("start", type=float)
     parser.add_argument("end", type=float)
     parser.add_argument("duration", type=float)
+    parser.add_argument("--clip", action="store_true", help="Play the whole proposed clip, without handles")
     args = parser.parse_args()
     cache = args.folder.parent / "previews"
     cache.mkdir(exist_ok=True)
@@ -92,7 +95,7 @@ def main():
         except OSError:
             pass
     output = cache / f"preview_{args.folder.name}.mp4"
-    render(args.folder, args.start, args.end, args.duration, output)
+    render(args.folder, args.start, args.end, args.duration, output, clip=args.clip)
     player = shutil.which("ffplay")
     if not player and sys.platform == "darwin" and Path("/opt/homebrew/bin/ffplay").is_file():
         player = "/opt/homebrew/bin/ffplay"

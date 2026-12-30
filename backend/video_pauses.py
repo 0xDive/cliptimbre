@@ -222,6 +222,8 @@ def main() -> int:
     parser.add_argument("--ignore-corners", action="store_true", help="Mask webcam overlays in the four corners")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--samples-out", type=Path)
+    parser.add_argument("--webcam", help="Recorded webcam rectangle in source percentages")
+    parser.add_argument("--youtube", action="store_true", help="Find player pauses and scene changes")
     parser.add_argument("--replays", action="store_true")
     parser.add_argument("--faults", action="store_true")
     args = parser.parse_args()
@@ -233,6 +235,19 @@ def main() -> int:
         write_preview(ffmpeg, clips, args.preview_at, args.output)
         return 0
     records = []
+    face_frames = 0
+    if args.youtube or args.webcam:
+        from youtube_visual import scan
+        if not args.samples_out:
+            parser.error("Visual analysis requires --samples-out")
+        records = list(scan(ffmpeg, clips, crop if args.youtube else None, args.ignore_corners, exclusions,
+                            args.output.with_name("visual.progress.json"),
+                            parse_crop(args.webcam, 5) if args.webcam else None))
+        face_frames = sum(r["face_frames"] for r in records)
+        if args.youtube or not args.replays:
+            args.samples_out.write_text(json.dumps(records), encoding="utf-8")
+            args.output.write_text(f"# scanned\t{len(records)}\n# faces\t{face_frames}\n", encoding="utf-8")
+            return 0
     holds = []
     scanned = 0
     for clip in clips:
@@ -252,6 +267,8 @@ def main() -> int:
     if args.samples_out:
         args.samples_out.write_text(json.dumps(records), encoding="utf-8")
     lines = [f"# scanned\t{scanned}"]
+    if args.webcam:
+        lines.append(f"# faces\t{face_frames}")
     lines.extend(f"{start:.6f}\t{end:.6f}" for start, end in sorted(holds))
     args.output.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 0

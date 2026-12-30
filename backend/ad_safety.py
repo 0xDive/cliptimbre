@@ -41,7 +41,8 @@ def load_audio(args) -> np.ndarray:
     if args.manifest:
         path = Path(args.manifest).expanduser().resolve()
         log(f"loading cut timeline audio manifest: {path}")
-        return load_manifest_mono_16k(path, args.input_offset, args.input_duration, log=log)
+        return load_manifest_mono_16k(path, args.input_offset, args.input_duration, log=log,
+                                     allow_silence=getattr(args, "transcript_only", False))
     path = Path(args.audio).expanduser().resolve()
     log(f"loading audio: {path}")
     return decode_mono_16k(path, args.input_offset, args.input_duration, log=log)
@@ -599,10 +600,11 @@ def run_worker(args) -> int:
     status_path = Path(args.status_file).expanduser().resolve() if args.status_file else None
     write_status(status_path, "starting")
 
-    terms_path = Path(args.terms).expanduser().resolve()
-    if not terms_path.exists():
-        raise FileNotFoundError(terms_path)
-    rules = load_rules(terms_path)
+    if not args.transcript_only:
+        terms_path = Path(args.terms).expanduser().resolve()
+        if not terms_path.exists():
+            raise FileNotFoundError(terms_path)
+        rules = load_rules(terms_path)
     audio = load_audio(args).astype(np.float32, copy=False)
     duration = audio.size / SAMPLE_RATE
     log(f"audio ready: duration={duration:.1f}s samples={audio.size}")
@@ -617,6 +619,17 @@ def run_worker(args) -> int:
         f"transcription done: engine={runtime.get('engine')} device={runtime.get('device')} "
         f"language={runtime.get('language')} probability={prob_text} segments={len(segment_records)}"
     )
+    timed = {
+        "duration_seconds": duration,
+        "words": [[w["start"], w["end"], w["word"]] for s in segment_records for w in s.get("words", [])],
+        "segments": [{"start": s["start"], "end": s["end"], "text": s["text"]} for s in segment_records],
+    }
+    if args.transcript_only:
+        output = Path(args.output_json).expanduser().resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(output, timed)
+        write_status(status_path, "complete", duration_seconds=duration, progress_seconds=duration, **runtime)
+        return 0
     write_status(status_path, "matching_rules", duration_seconds=duration, progress_seconds=duration, **runtime)
 
     events, word_count = review_transcript(segment_records, rules)
@@ -640,7 +653,7 @@ def run_worker(args) -> int:
         "insult_classifier_version": 2,
         "policy_mode": "conservative_audio_review",
         "disclaimer": "Audio transcript screening cannot guarantee a green monetization icon. YouTube also evaluates visuals, title, thumbnail, description and context.",
-        "duration_seconds": duration,
+        **timed,
         "language": runtime.get("language"),
         "language_probability": runtime.get("language_probability"),
         "model": args.model,
@@ -654,8 +667,6 @@ def run_worker(args) -> int:
         "category_counts": counts,
         "events": events,
         "transcript": transcript_text,
-        "words": [[w["start"], w["end"], w["word"]] for s in segment_records for w in s.get("words", [])],
-        "segments": [{"start": s["start"], "end": s["end"], "text": s["text"]} for s in segment_records],
     }
 
     out_json = Path(args.output_json).expanduser().resolve()
@@ -793,6 +804,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stall-timeout-seconds", type=float, default=900.0)
     p.add_argument("--model-load-timeout-seconds", type=float, default=1800.0)
     p.add_argument("--terms")
+    p.add_argument("--transcript-only", action="store_true", help="Save word timings without a safety report")
     p.add_argument("--output")
     p.add_argument("--output-json")
     p.add_argument("--status-file", default=None)
@@ -809,7 +821,7 @@ def main() -> int:
         return 0
     if not args.audio and not args.manifest:
         p.error("one of --audio/--manifest is required")
-    for name in ("terms", "output", "output_json"):
+    for name in (("output_json",) if args.transcript_only else ("terms", "output", "output_json")):
         if not getattr(args, name):
             p.error(f"--{name.replace('_', '-')} is required")
     if args.worker:

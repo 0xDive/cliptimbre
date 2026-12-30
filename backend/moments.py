@@ -8,16 +8,12 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 
 from process_utils import NO_WINDOW
+from clip_context import select_context_clips, tokens
 from video_pauses import parse_crop, picture_filters
-
-
-def tokens(text):
-    return re.findall(r"[^\W_]+", text.casefold().replace("ё", "е"))
 
 
 def search(report, query):
@@ -143,7 +139,7 @@ def reactions(audio):
         yield a/20, b/20, kind, strength, "Rhythmic bursts" if laugh else "Loud vocal peak"
 
 
-def highlights(events, duration, votes):
+def ranked_events(events, votes):
     # A small prior keeps one vote from dominating the entire list.
     weights = defaultdict(list)
     for label, vote in votes:
@@ -158,8 +154,12 @@ def highlights(events, duration, votes):
         history = weights[kind]
         score += .32*sum(history)/(3+len(history)) + min(.25, crowd*.12)
         ranked.append((score, start, end, kind, detail))
+    return sorted(ranked, reverse=True)
+
+
+def highlights(events, duration, votes):
     chosen = []
-    for score, start, end, kind, detail in sorted(ranked, reverse=True):
+    for score, start, end, kind, detail in ranked_events(events, votes):
         if any(abs(start-t) < 15 for t in chosen):
             continue
         chosen.append(start)
@@ -168,9 +168,12 @@ def highlights(events, duration, votes):
             break
 
 
-def as_tsv(rows):
-    for start, end, kind, score, detail in rows:
-        yield f"{start:.4f}\t{end:.4f}\t{kind}\t{score:.4f}\t{' '.join(detail.split())}"
+def as_tsv(rows, titles=None):
+    for i, (start, end, kind, score, detail) in enumerate(rows):
+        line = f"{start:.4f}\t{end:.4f}\t{kind}\t{score:.4f}\t{' '.join(detail.split())}"
+        if titles and titles[i]:
+            line += "\t" + " ".join(titles[i].split())
+        yield line
 
 
 def audio_checks(audio, holds, smart, faults, speech=()):
@@ -257,6 +260,8 @@ def main():
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--reactions", action="store_true")
     parser.add_argument("--highlights", action="store_true")
+    parser.add_argument("--auto-edit", type=json.loads)
+    parser.add_argument("--clip-transcript", type=Path)
     parser.add_argument("--votes", type=Path)
     parser.add_argument("--duration", type=float)
     parser.add_argument("--output", type=Path)
@@ -273,11 +278,15 @@ def main():
             print("\n".join(as_tsv(rows)))
         return
     events = []
+    visual = []
     checks, holds = [], []
     if args.samples_in:
         import numpy as np
         sequences = []
         for record in json.loads(args.samples_in.read_text(encoding="utf-8")):
+            if "youtube" in record:
+                visual.append(record)
+                continue
             t = record["origin"]
             holds.extend((a+t,b+t) for a,b in record["holds"])
             if args.replays:
@@ -293,17 +302,30 @@ def main():
         filters = picture_filters(parse_crop(args.crop), args.ignore_corners, [parse_crop(v, 2) for v in args.exclude], fps=2)
         clips = json.loads(args.video.read_text(encoding="utf-8"))["clips"]
         events.extend(repeats(sample_video(clips, filters)))
-    if args.audio or args.manifest:
+    if args.auto_edit and args.auto_edit["mode"] == "youtube":
+        from watch_sessions import select_watches
+        from youtube_titles import timeline_titles
+        voice = json.loads(args.voice_report.read_text(encoding="utf-8")) if args.voice_report else None
+        rows = select_watches(visual, args.duration, args.auto_edit, voice)
+        titles = timeline_titles(rows, visual)
+        args.output.write_text("\n".join(as_tsv(rows, titles))+"\n", encoding="utf-8")
+        return
+    context = args.auto_edit.get("context", 0) if args.auto_edit and args.highlights else 0
+    if (args.audio or args.manifest) and context not in (3, 4):
         from timeline_audio import decode_mono_16k, load_manifest_mono_16k
         load = load_manifest_mono_16k if args.manifest else decode_mono_16k
-        options = {"allow_silence": True} if args.manifest and args.faults else {}
+        options = {"allow_silence": True} if args.manifest and (args.faults or args.auto_edit) else {}
         audio = load(args.manifest or args.audio, args.input_offset, args.input_duration, **options)
         if args.smart or args.faults:
             speech = []
             if args.voice_report:
                 speech = json.loads(args.voice_report.read_text(encoding="utf-8"))["vad"]["regions_samples"]
             checks.extend(audio_checks(audio, holds, args.smart, args.faults, speech))
-        if not (args.smart or args.faults) or args.reactions or args.highlights:
+        if args.auto_edit and args.auto_edit["mode"] == "full":
+            from auto_edit import silence_cuts
+            checks.extend(silence_cuts(audio, args.auto_edit, holds if args.samples_in else None,
+                                       args.manifest, args.input_offset))
+        elif not (args.smart or args.faults) or args.reactions or args.highlights:
             events.extend(reactions(audio))
     results = sorted(events + checks)
     if args.highlights:
@@ -313,8 +335,25 @@ def main():
                 pair = line.split("\t")
                 if len(pair) == 2 and pair[1] in ("keep", "skip"):
                     votes.append(pair)
-        results = list(highlights(events, args.duration, votes)) + results
-    args.output.write_text("\n".join(as_tsv(results))+"\n", encoding="utf-8")
+        if args.auto_edit:
+            ranked = ranked_events(events, votes)
+            if context:
+                from clip_context import clip_spans
+                report = json.loads(args.clip_transcript.read_text(encoding="utf-8"))
+                duration = min(args.duration, report["duration_seconds"])
+                coverage = clip_spans(duration, args.manifest, args.input_offset)
+                voice = json.loads(args.voice_report.read_text(encoding="utf-8")) if args.voice_report else None
+                results = select_context_clips(ranked, report, duration, args.auto_edit, coverage, voice, visual)
+            else:
+                from auto_edit import select_clips
+                results = select_clips(ranked, audio, args.duration, args.auto_edit)
+        else:
+            results = list(highlights(events, args.duration, votes)) + results
+    titles = None
+    if context == 5 and args.auto_edit["mode"] == "clips":
+        from youtube_titles import timeline_titles
+        titles = timeline_titles(results, visual, shorts=True)
+    args.output.write_text("\n".join(as_tsv(results, titles))+"\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
